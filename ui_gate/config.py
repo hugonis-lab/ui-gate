@@ -39,6 +39,8 @@ class GateConfig:
     min_apca_body_lc: int = int(os.environ.get("UI_GATE_MIN_APCA_BODY_LC", "60"))
     min_apca_large_lc: int = int(os.environ.get("UI_GATE_MIN_APCA_LARGE_LC", "45"))
     max_overlap_area_px: int = int(os.environ.get("UI_GATE_MAX_OVERLAP_PX", "16"))
+    allow_emojis: bool = os.environ.get("UI_GATE_ALLOW_EMOJIS", "0").strip().lower() in ("1", "true", "yes")
+    emoji_ignore_selector: str = os.environ.get("UI_GATE_EMOJI_IGNORE_SELECTOR", "").strip()
 
     # Tier 3 System-One (/v1/systemone) endpoint & selective abstention bands
     systemone_url: str = os.environ.get("UI_GATE_SYSTEMONE_URL", "http://127.0.0.1:8082")

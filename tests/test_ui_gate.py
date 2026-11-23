@@ -93,6 +93,117 @@ class TestUiGate(unittest.TestCase):
             s_fail = ScreenSample("fail", "fail", (390, 844), p, p, {"docOverflowX": 0, "overlapCount": 1, "clippedCount": 0, "sub24Count": 0, "lowApcaCount": 0})
             self.assertEqual(plug.run(s_fail, ctx).verdict, "FAIL")
 
+            s_emoji = ScreenSample(
+                "emoji",
+                "emoji",
+                (390, 844),
+                p,
+                p,
+                {
+                    "docOverflowX": 0,
+                    "overlapCount": 0,
+                    "clippedCount": 0,
+                    "sub24Count": 0,
+                    "lowApcaCount": 0,
+                    "emojiCount": 2,
+                    "emojiSample": [
+                        {"codepoints": "U+1F680", "source": "text", "el": 'button.cta("Deploy")'},
+                        {"codepoints": "U+26A1", "source": "::before", "el": "span.badge"},
+                    ],
+                },
+            )
+            res_emoji = plug.run(s_emoji, ctx)
+            self.assertEqual(res_emoji.verdict, "FAIL")
+            self.assertTrue(any("U+1F680" in f and "emoji" in f.lower() for f in res_emoji.findings))
+
+            # Explicit config opt-out allows emojis only when UI_GATE_ALLOW_EMOJIS=1.
+            ctx_allow = GateContext(config=GateConfig(allow_emojis=True))
+            self.assertEqual(plug.run(s_emoji, ctx_allow).verdict, "PASS")
+
+    def test_live_chromium_tier1_emoji_guard(self):
+        import shutil
+        from ui_gate.capture import capture_screens
+
+        cfg = GateConfig()
+        if not shutil.which(cfg.chromium_bin):
+            self.skipTest("Chromium binary not installed")
+
+        rocket = chr(0x1F680)
+        bolt = chr(0x26A1)
+        chat = chr(0x1F4AC)
+        warn_vs16 = chr(0x26A0) + chr(0xFE0F)
+        clean_html = (
+            "<!doctype html><html><head><title>Clean Observatory UI</title>"
+            "<style>body{background:#111;color:#eee;font-family:sans-serif;}"
+            "button,input{min-width:48px;min-height:48px;background:#222;color:#fff;border:1px solid #444;}"
+            ".bullet::before{content:'\\2022 ';}</style></head>"
+            "<body><h1>Status ✓</h1><p class='bullet'>Monochrome glyphs: ✗ ✕ ✦ ▸ ▶ ○ ● ★ → ↗ © ® ™</p>"
+            "<button aria-label='Deploy release'>Deploy</button>"
+            "<input placeholder='Search logs...' />"
+            "</body></html>"
+        )
+        dirty_html = (
+            f"<!doctype html><html><head><title>{rocket} Dirty UI</title>"
+            "<style>body{background:#111;color:#eee;font-family:sans-serif;}"
+            "button,input{min-width:48px;min-height:48px;background:#222;color:#fff;border:1px solid #444;}"
+            ".tag::before{content:'\\1F525 ';}</style></head>"
+            f"<body><button><span aria-hidden='true'>{bolt}</span> Fast Deploy</button>"
+            f"<span class='tag'>Hot</span>"
+            f"<input placeholder='{chat} Type message' title='{warn_vs16} Caution' />"
+            f"<div class='user-msg'>{rocket} user authored</div>"
+            "</body></html>"
+        )
+
+        class HtmlHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = (clean_html if self.path == "/clean" else dirty_html).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HtmlHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with TemporaryDirectory() as td:
+                plug = Tier1DomPlugin()
+                clean_samples = capture_screens(
+                    f"http://127.0.0.1:{port}/clean",
+                    Path(td) / "clean",
+                    cfg,
+                    [(1280, 800, False)],
+                    settle_s=0.3,
+                )
+                clean_res = plug.run(clean_samples[0], GateContext(config=cfg))
+                self.assertEqual(clean_samples[0].dom_metrics.get("emojiCount"), 0, clean_samples[0].dom_metrics)
+                self.assertEqual(clean_res.verdict, "PASS", clean_res.findings)
+
+                dirty_samples = capture_screens(
+                    f"http://127.0.0.1:{port}/dirty",
+                    Path(td) / "dirty",
+                    cfg,
+                    [(1280, 800, False)],
+                    settle_s=0.3,
+                )
+                dirty_m = dirty_samples[0].dom_metrics
+                # Catches title, aria-hidden span, CSS ::before, placeholder, title attr, and div text
+                self.assertGreaterEqual(dirty_m.get("emojiCount", 0), 5, dirty_m)
+                sources = {item.get("source") for item in (dirty_m.get("emojiSample") or [])}
+                self.assertIn("document.title", sources)
+                self.assertIn("text", sources)
+                self.assertIn("::before", sources)
+                dirty_res = plug.run(dirty_samples[0], GateContext(config=cfg))
+                self.assertEqual(dirty_res.verdict, "FAIL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_tier2_pixel_clutter(self):
         with TemporaryDirectory() as td:
             clean = _make_png(Path(td) / "clean.png", noisy=False)

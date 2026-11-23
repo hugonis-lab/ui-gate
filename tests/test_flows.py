@@ -266,6 +266,22 @@ class TestFlows(unittest.TestCase):
         self.assertEqual(verdict_cls, "FAIL")
         self.assertEqual(len(findings_cls), 3)
 
+        rep_emoji = _sample_report(include_failure=False)
+        rep_emoji.steps[0].emoji_count = 1
+        rep_emoji.steps[0].emoji_samples = [{"codepoints": "U+1F680", "source": "text", "el": "button.cta"}]
+        verdict_em, findings_em = evaluate_flow_budgets(
+            rep_emoji.steps,
+            cls_total=0.01,
+            max_cls=0.10,
+            console_errors=[],
+            max_console_errors=0,
+            failed_requests=[],
+            max_failed_requests=0,
+            max_emojis=0,
+        )
+        self.assertEqual(verdict_em, "FAIL")
+        self.assertTrue(any("emoji" in f.lower() and "U+1F680" in f for f in findings_em))
+
     def test_select_keyframes_caps_at_six_preserving_boundaries_and_failures(self):
         with TemporaryDirectory() as td:
             steps = []

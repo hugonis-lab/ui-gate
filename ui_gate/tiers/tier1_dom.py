@@ -1,6 +1,7 @@
-"""Tier 1: Deterministic DOM, Geometry, Fitts Touch Target, and APCA Contrast Guard (0% flake)."""
+"""Tier 1: Deterministic DOM, Geometry, Fitts Touch Target, APCA Contrast, and Zero-Emoji Guard (0% flake)."""
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
@@ -30,7 +31,131 @@ def apca_lc(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
     return 0.0 if abs(sapc) < 0.1 else abs((sapc + 0.027) * 100.0)
 
 
-TIER1_DOM_PROBE_JS = r"""
+_EMOJI_SCANNER_FN_JS = r"""
+  const emojiIgnoreSelector = __EMOJI_IGNORE_SELECTOR__;
+  const emojiRe = /(?:\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|(?:(?:\p{Emoji_Presentation}|(?=\p{Extended_Pictographic})[\u{1F000}-\u{1FFFF}]|\p{Extended_Pictographic}\uFE0F)(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\p{Emoji_Modifier})?)*))/gu;
+
+  const toCodepoints = (s) =>
+    Array.from(s).map(ch => 'U+' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')).join(' ');
+
+  const isIgnored = (el) => {
+    if (!emojiIgnoreSelector || !el || el.nodeType !== 1) return false;
+    try {
+      return Boolean(el.closest(emojiIgnoreSelector));
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const isRenderedElement = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden) return false;
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+      cur = cur.parentElement;
+    }
+    const st = getComputedStyle(el);
+    if (st.display === 'contents') return true;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
+  };
+
+  const scanUiEmojis = (labelFn) => {
+    const emojiHits = [];
+    let emojiCount = 0;
+
+    const recordMatches = (text, source, elLabel) => {
+      if (!text) return;
+      emojiRe.lastIndex = 0;
+      let m;
+      while ((m = emojiRe.exec(text)) !== null) {
+        emojiCount++;
+        if (emojiHits.length < 8) {
+          emojiHits.push({
+            codepoints: toCodepoints(m[0]),
+            source,
+            el: elLabel,
+            text: text.trim().replace(/\s+/g, ' ').slice(0, 48),
+          });
+        }
+      }
+    };
+
+    if (document.title) {
+      recordMatches(document.title, 'document.title', 'title');
+    }
+
+    if (document.body) {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const txt = node.nodeValue || '';
+        if (!txt.trim()) continue;
+        const parent = node.parentElement;
+        if (!parent || isIgnored(parent) || !isRenderedElement(parent)) continue;
+        recordMatches(txt, 'text', labelFn(parent));
+      }
+
+      const elements = document.body.querySelectorAll('*');
+      for (const el of elements) {
+        if (isIgnored(el) || !isRenderedElement(el)) continue;
+        const elLbl = labelFn(el);
+
+        for (const pseudo of ['::before', '::after']) {
+          const rawContent = getComputedStyle(el, pseudo).content;
+          if (rawContent && rawContent !== 'none' && rawContent !== 'normal') {
+            const unquoted = rawContent.replace(/^["']|["']$/g, '');
+            recordMatches(unquoted, pseudo, elLbl);
+          }
+        }
+
+        for (const attr of ['placeholder', 'title', 'aria-label']) {
+          const val = el.getAttribute(attr);
+          if (val) recordMatches(val, `attr:${attr}`, elLbl);
+        }
+
+        if (el.tagName === 'INPUT') {
+          const tp = (el.getAttribute('type') || '').toLowerCase();
+          if ((tp === 'button' || tp === 'submit' || tp === 'reset') && el.value) {
+            recordMatches(el.value, 'attr:value', elLbl);
+          }
+        }
+      }
+    }
+
+    return { emojiCount, emojiSample: emojiHits };
+  };
+"""
+
+
+def build_emoji_probe_js(emoji_ignore_selector: str = "") -> str:
+    """Build standalone CDP JS expression that scans rendered DOM/CSS/attrs for emojis."""
+    scanner_body = _EMOJI_SCANNER_FN_JS.replace("__EMOJI_IGNORE_SELECTOR__", json.dumps(emoji_ignore_selector or ""))
+    return (
+        "(() => {\n"
+        "  const labelOf = (el) => {\n"
+        "    const id = el.id ? '#' + el.id : '';\n"
+        "    const cls = typeof el.className === 'string' && el.className.trim()\n"
+        "      ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.') : '';\n"
+        "    return `${el.tagName.toLowerCase()}${id}${cls}`;\n"
+        "  };\n"
+        + scanner_body
+        + "\n  return scanUiEmojis(labelOf);\n"
+        "})()\n"
+    )
+
+
+def build_tier1_dom_probe_js(emoji_ignore_selector: str = "") -> str:
+    """Build full Tier 1 DOM probe JS with geometry, Fitts, APCA, and zero-emoji checks."""
+    scanner_body = _EMOJI_SCANNER_FN_JS.replace("__EMOJI_IGNORE_SELECTOR__", json.dumps(emoji_ignore_selector or ""))
+    return _TIER1_DOM_PROBE_TEMPLATE.replace("__EMOJI_SCANNER_BLOCK__", scanner_body)
+
+
+_TIER1_DOM_PROBE_TEMPLATE = r"""
 (() => {
   const vw = window.innerWidth, vh = window.innerHeight;
   const docOverflowX = Math.max(0, document.documentElement.scrollWidth - vw);
@@ -124,6 +249,9 @@ TIER1_DOM_PROBE_JS = r"""
     }
   }
 
+__EMOJI_SCANNER_BLOCK__
+  const emojiRes = scanUiEmojis(labelOf);
+
   return {
     viewport: `${vw}x${vh}`,
     docOverflowX,
@@ -138,9 +266,13 @@ TIER1_DOM_PROBE_JS = r"""
     lowApcaSample: lowApca.slice(0, 6),
     clippedCount: clipped.length,
     clippedSample: clipped.slice(0, 4),
+    emojiCount: emojiRes.emojiCount,
+    emojiSample: emojiRes.emojiSample,
   };
 })()
 """
+
+TIER1_DOM_PROBE_JS = build_tier1_dom_probe_js()
 
 
 class Tier1DomPlugin:
@@ -166,6 +298,18 @@ class Tier1DomPlugin:
         if m.get("clippedCount", 0) > 0:
             hard_fail = True
             findings.append(f"{m['clippedCount']} silent clipped text node(s)")
+        if not ctx.config.allow_emojis and m.get("emojiCount", 0) > 0:
+            hard_fail = True
+            sample_preview = [
+                f"{item.get('codepoints', '?')}@{item.get('source', '?')}({item.get('el', '?')})"
+                for item in (m.get("emojiSample") or [])[:4]
+                if isinstance(item, dict)
+            ]
+            detail = f": {', '.join(sample_preview)}" if sample_preview else ""
+            findings.append(
+                f"{m['emojiCount']} emoji(s) rendered in user-facing UI{detail} "
+                "(use monochrome inline SVG icons or plain typography)"
+            )
         if m.get("sub24Count", 0) > 0:
             warn = True
             findings.append(f"{m['sub24Count']} interactive target(s) below 24px WCAG 2.2 AA floor")

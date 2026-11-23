@@ -47,7 +47,7 @@ ui-gate init-ci --target forgejo --dir ./my-pwa
 
 | Tier | Method | What It Catches |
 | :--- | :--- | :--- |
-| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, overlapping boxes, clipped text, small touch targets, and APCA contrast failures |
+| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, overlapping boxes, clipped text, rendered UI emojis (text, `::before`/`::after`, attributes, title), small touch targets, and APCA contrast failures |
 | **Tier 2** | Deterministic pixel math | Edge-density clutter, luminance entropy, and top-5% visual saliency focus |
 | **Tier 3** | System-One decision model | Calibrated `PASS` / `ABSTAIN` / `FAIL` scoring via `/v1/systemone` (e.g., `OneJev1.6-4B`) |
 | **Tier 4** | Vision LLM sign-off | Deep critique on abstentions, final sign-off, and position-swapped Before vs. After comparisons |
@@ -64,6 +64,8 @@ All runtime settings live in environment variables (see [`.env.example`](.env.ex
 | `UI_GATE_VLM_URL` / `UI_GATE_VLM_MODEL` | OpenAI-compatible multimodal endpoint for Tier 4 |
 | `UI_GATE_VLM_API_KEY` | Optional API key for the Tier 4 endpoint |
 | `UI_GATE_AUTH_HEADER` / `UI_GATE_AUTH_TOKEN` | Optional auth credentials for local or staging apps |
+| `UI_GATE_ALLOW_EMOJIS` | Set to `1` only to opt out of the default zero-emoji Tier 1 DOM gate |
+| `UI_GATE_EMOJI_IGNORE_SELECTOR` | Optional CSS selector excluding user-authored content containers from DOM emoji checks |
 | `UI_GATE_MAX_GPU_WATTS` | Optional NVML GPU power cap checked before `serve-int8` |
 
 ## Extending with Plugins

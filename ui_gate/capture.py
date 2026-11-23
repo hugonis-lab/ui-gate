@@ -15,7 +15,7 @@ from PIL import Image
 
 from .config import GateConfig
 from .core import ScreenSample
-from .tiers.tier1_dom import TIER1_DOM_PROBE_JS
+from .tiers.tier1_dom import build_tier1_dom_probe_js
 
 
 def _free_port() -> int:
@@ -176,7 +176,10 @@ async def _capture_async(
                     idx += 1
                     slug = f"{idx:02d}-{tab_slug}-{vw}x{vh}"
                     label = f"{tab_slug} ({vw}x{vh})"
-                    ev = await send("Runtime.evaluate", {"expression": TIER1_DOM_PROBE_JS, "returnByValue": True})
+                    ev = await send(
+                        "Runtime.evaluate",
+                        {"expression": build_tier1_dom_probe_js(cfg.emoji_ignore_selector), "returnByValue": True},
+                    )
                     dom_metrics = ev.get("result", {}).get("value", {}) or {}
                     shot = await send("Page.captureScreenshot", {"format": "png"})
                     raw_path = out_dir / f"{slug}.png"

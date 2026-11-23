@@ -21,6 +21,7 @@ from PIL import Image
 from .capture import _apply_auth_query, _free_port
 from .config import GateConfig
 from .core import aggregate_verdict
+from .tiers.tier1_dom import build_emoji_probe_js
 from .tiers.tier3_systemone import classify_verdict
 
 VALID_ACTIONS: tuple[str, ...] = (
@@ -355,6 +356,7 @@ class FlowSpec:
     max_cls: float = 0.10
     max_console_errors: int = 0
     max_failed_requests: int = 0
+    max_emojis: int = 0
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -377,6 +379,7 @@ class FlowSpec:
             max_cls=float(data.get("max_cls", 0.10)),
             max_console_errors=int(data.get("max_console_errors", 0)),
             max_failed_requests=int(data.get("max_failed_requests", 0)),
+            max_emojis=int(data.get("max_emojis", 0)),
             steps=[FlowStep.from_dict(s) for s in raw_steps],
         )
 
@@ -407,6 +410,8 @@ class FlowStepResult:
     network_requests: int = 0
     failed_requests: list[dict[str, Any]] = field(default_factory=list)
     console_errors: list[dict[str, Any]] = field(default_factory=list)
+    emoji_count: int = 0
+    emoji_samples: list[dict[str, Any]] = field(default_factory=list)
     offline: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -427,6 +432,8 @@ class FlowStepResult:
             "network_requests": self.network_requests,
             "failed_requests": self.failed_requests,
             "console_errors": self.console_errors,
+            "emoji_count": self.emoji_count,
+            "emoji_samples": self.emoji_samples,
             "offline": self.offline,
         }
 
@@ -474,6 +481,8 @@ class FlowReport:
     steps: list[FlowStepResult]
     console_errors: list[dict[str, Any]] = field(default_factory=list)
     failed_requests: list[dict[str, Any]] = field(default_factory=list)
+    emoji_count: int = 0
+    emoji_samples: list[dict[str, Any]] = field(default_factory=list)
     findings: list[str] = field(default_factory=list)
     systemone: SystemOneFlowResult | None = None
 
@@ -492,6 +501,8 @@ class FlowReport:
             "max_cls": self.max_cls,
             "console_error_count": len(self.console_errors),
             "failed_request_count": len(self.failed_requests),
+            "emoji_count": self.emoji_count,
+            "emoji_samples": self.emoji_samples,
             "console_errors": self.console_errors,
             "failed_requests": self.failed_requests,
             "findings": self.findings,
@@ -537,8 +548,10 @@ def evaluate_flow_budgets(
     max_console_errors: int,
     failed_requests: list[dict[str, Any]],
     max_failed_requests: int,
+    max_emojis: int = 0,
+    allow_emojis: bool = False,
 ) -> tuple[str, list[str]]:
-    """Evaluate deterministic flow-level budgets across all steps, CLS, console, and network."""
+    """Evaluate deterministic flow-level budgets across all steps, CLS, console, network, and UI emojis."""
     findings: list[str] = []
     for s in steps:
         if s.status != "PASS":
@@ -550,6 +563,18 @@ def evaluate_flow_budgets(
         findings.append(f"{len(console_errors)} console error(s) exceeded limit {max_console_errors}")
     if len(failed_requests) > max_failed_requests:
         findings.append(f"{len(failed_requests)} failed HTTP request(s) exceeded limit {max_failed_requests}")
+    if not allow_emojis:
+        peak_emojis = max((s.emoji_count for s in steps), default=0)
+        if peak_emojis > max_emojis:
+            offending = [s for s in steps if s.emoji_count > max_emojis]
+            sample_parts = [
+                f"{item.get('codepoints', '?')}@{item.get('source', '?')}({item.get('el', '?')})"
+                for item in (offending[0].emoji_samples[:3] if offending else [])
+            ]
+            detail = f" ({', '.join(sample_parts)})" if sample_parts else ""
+            findings.append(
+                f"{peak_emojis} emoji(s) rendered in user-facing UI exceeded limit {max_emojis}{detail}"
+            )
     return ("FAIL" if findings else "PASS"), findings
 
 
@@ -1191,7 +1216,24 @@ async def _run_flow_async(
                 )
 
                 screenshot_path: str | None = None
+                step_emoji_count = 0
+                step_emoji_samples: list[dict[str, Any]] = []
                 if step.should_capture:
+                    try:
+                        emoji_res = await eval_js(build_emoji_probe_js(cfg.emoji_ignore_selector))
+                        if isinstance(emoji_res, dict):
+                            step_emoji_count = int(emoji_res.get("emojiCount") or 0)
+                            step_emoji_samples = list(emoji_res.get("emojiSample") or [])
+                            if not cfg.allow_emojis and step_emoji_count > spec.max_emojis:
+                                status = "FAIL"
+                                budget_ok = False
+                                preview = ", ".join(
+                                    f"{item.get('codepoints', '?')}@{item.get('source', '?')}"
+                                    for item in step_emoji_samples[:3]
+                                )
+                                notes.append(f"{step_emoji_count} UI emoji(s) detected ({preview})")
+                    except Exception:
+                        pass
                     try:
                         shot = await send("Page.captureScreenshot", {"format": "png"})
                         fname = f"step_{idx:02d}_{_slugify(state_name or step.label)}.png"
@@ -1220,6 +1262,8 @@ async def _run_flow_async(
                         network_requests=step_req_count,
                         failed_requests=list(step_failed_requests),
                         console_errors=list(step_console_errors),
+                        emoji_count=step_emoji_count,
+                        emoji_samples=step_emoji_samples,
                         offline=is_offline,
                     )
                 )
@@ -1235,7 +1279,16 @@ async def _run_flow_async(
                 max_console_errors=spec.max_console_errors,
                 failed_requests=all_failed_requests,
                 max_failed_requests=spec.max_failed_requests,
+                max_emojis=spec.max_emojis,
+                allow_emojis=cfg.allow_emojis,
             )
+
+            peak_emoji_count = max((s.emoji_count for s in step_results), default=0)
+            all_emoji_samples: list[dict[str, Any]] = []
+            for s in step_results:
+                for item in s.emoji_samples:
+                    if len(all_emoji_samples) < 8:
+                        all_emoji_samples.append({"step": s.index, **item})
 
             return FlowReport(
                 name=spec.name,
@@ -1251,6 +1304,8 @@ async def _run_flow_async(
                 steps=step_results,
                 console_errors=all_console_errors,
                 failed_requests=all_failed_requests,
+                emoji_count=peak_emoji_count,
+                emoji_samples=all_emoji_samples,
                 findings=findings,
             )
     finally:

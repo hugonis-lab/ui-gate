@@ -124,7 +124,9 @@ class Tier4VlmPlugin:
             f"Tier-1 deterministic DOM telemetry: {json.dumps(t1.metrics if t1 else {})}\n"
             f"Tier-3 System-One calibrated probabilities: {json.dumps(t3.metrics if t3 else {})}\n\n"
             "Inspect the screenshot against UI first principles (visual hierarchy, Gestalt grouping, "
-            "Fitts touch ergonomics, APCA legibility, data-ink ratio, optical alignment).\n"
+            "Fitts touch ergonomics, APCA legibility, data-ink ratio, optical alignment, and zero emojis "
+            "in user-facing UI chrome — flag any rendered emoji glyph as REQUEST_CHANGES in favor of "
+            "crisp monochrome SVG icons or plain typography).\n"
             "Return ONLY valid raw JSON (no markdown fences) with keys:\n"
             '  "signoff": "APPROVE" | "APPROVE_WITH_NITS" | "REQUEST_CHANGES",\n'
             '  "score_10": number (1-10),\n'
