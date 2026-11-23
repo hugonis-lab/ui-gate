@@ -1,53 +1,75 @@
-# `ui-gate`
+# UI Gate
 
-Composable, plugin-extensible **4-tier automated UI design quality gate** for web apps and PWAs.
+Catch web layout bugs, low contrast, and visual regressions automatically before you ship.
 
-Rather than relying on slow, uncalibrated generative VLM "rate this 1–10" prompts on every iteration, `ui-gate` funnels every screen through four progressively deeper layers:
+Slow vision models are a poor fit for every CSS tweak. UI Gate runs each screen through four layers instead, starting with fast deterministic browser checks and escalating to vision models only when needed.
 
-1. **Tier 1 — Deterministic DOM / Geometry / APCA Guards (`0%` flake):** Headless Chromium CDP checks for horizontal overflow, bounding-box overlaps, silent text clipping, `<24 px` / `<44 px` touch targets (Fitts's Law & WCAG 2.2 AA), and simplified **APCA Lc** perceptual contrast.
-2. **Tier 2 — Deterministic Pixel Math:** Edge-density visual clutter proxy, Shannon luminance entropy, and top-5% contrast saliency centroid.
-3. **Tier 3 — Fast Calibrated System-One Multimodal Gate (`/v1/systemone`):** Single-pass probabilistic scoring (`noul`, `choice`, `score`) with **selective abstention** (`PASS` / `ABSTAIN` / `FAIL`) via models such as `OmniJev/OneJev1.6-4B` on `Flide`.
-4. **Tier 4 — System-Two VLM Sign-Off & Position-Swapped Pairwise Judge:** Any OpenAI-compatible multimodal endpoint — invoked selectively on Tier 3 abstentions in `--mode fast`, or unconditionally as a final pre-commit sign-off in `--mode signoff`, plus position-swapped `[Before, After]` / `[After, Before]` pairwise judging (`ui-gate compare`).
+## Installation
 
-Includes **`ui_gate.engines.flide_int8_sm86`**, a drop-in Ampere `sm_86+` INT8 (`torch._int_mm`, fused `SwiGLU` FFN, selective INT8 ViT MLP + fused tanh-GELU inside `VisionGraphs`, fused `RMSNorm → INT8`) plugin for `Flide` that fits `OneJev1.6-4B` on a single 8 GB GPU (~`175 ms` for 8 forked UI questions at `1024 px`).
+Requires Python 3.11+ and Playwright with Chromium.
+
+```bash
+pip install -e .
+cp .env.example .env
+```
+
+Edit `.env` to point at your optional System-One or OpenAI-compatible vision endpoints.
 
 ## Quick Start
 
+Run the fast inner-loop check (Tiers 1–3, escalating to Tier 4 only when uncertain):
+
 ```bash
-cp .env.example .env
-# Edit .env or export env vars (12-Factor config)
-
-# 1. Fast inner-loop gate (Tiers 1-3, escalates to Tier 4 only on abstain/fail):
 ui-gate run http://localhost:3000 --mode fast --viewports 390x844,1280x800
+```
 
-# 2. Final pre-commit sign-off pass (all 4 tiers):
-ui-gate run http://localhost:3000 --mode signoff --tabs "home:button[data-tab=home],settings:button[data-tab=settings]"
+Run a full pre-commit sign-off across all four tiers and multiple UI tabs:
 
-# 3. Preview a local CSS branch against a running app via CDP Fetch interception:
+```bash
+ui-gate run http://localhost:3000 --mode signoff \
+  --tabs "home:button[data-tab=home],settings:button[data-tab=settings]"
+```
+
+Test a local stylesheet against a live app without rebuilding, then judge before vs. after:
+
+```bash
 ui-gate run http://localhost:3000 --override-css ./styles.css --out-dir ./after_caps
-
-# 4. Position-swapped pairwise judge (Before vs After):
 ui-gate compare ./before_caps ./after_caps
+```
 
-# 5. Serve OneJev1.6-4B on a single 8 GB Ampere GPU (sm_86 INT8 plugin):
-ui-gate serve-int8 --model OmniJev/OneJev1.6-4B --gpu 0 --port 8082
+Scaffold a portable Forgejo or GitHub Actions workflow in any web project:
 
-# 6. Scaffold a portable Forgejo Actions, GitHub Actions, or pre-push hook:
+```bash
 ui-gate init-ci --target forgejo --dir ./my-pwa
 ```
 
-## Extending with Custom Plugins
+## How the 4-Tier Gate Works
 
-Implement the `TierPlugin` protocol (`name`, `order`, `run(sample, ctx) -> TierResult`) and register via `UI_GATE_PLUGINS="my_pkg.checks:make_plugin"` or programmatically via `TierRegistry.register(...)`.
+| Tier | Method | What It Catches |
+| :--- | :--- | :--- |
+| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, overlapping boxes, clipped text, small touch targets, and APCA contrast failures |
+| **Tier 2** | Deterministic pixel math | Edge-density clutter, luminance entropy, and top-5% visual saliency focus |
+| **Tier 3** | System-One decision model | Calibrated `PASS` / `ABSTAIN` / `FAIL` scoring via `/v1/systemone` (e.g., `OneJev1.6-4B`) |
+| **Tier 4** | Vision LLM sign-off | Deep critique on abstentions, final sign-off, and position-swapped Before vs. After comparisons |
+
+UI Gate also bundles `ui_gate.engines.flide_int8_sm86`, an Ampere INT8 plugin that serves `OneJev1.6-4B` on a single 8 GB GPU (`ui-gate serve-int8 --model OmniJev/OneJev1.6-4B --gpu 0 --port 8082`).
 
 ## Configuration
 
-All runtime settings are configured via environment variables (see [`.env.example`](.env.example)):
-- `UI_GATE_SYSTEMONE_URL` — System-One `/v1/systemone` endpoint
-- `UI_GATE_VLM_URL`, `UI_GATE_VLM_MODEL`, `UI_GATE_VLM_API_KEY` — OpenAI-compatible VLM endpoint for Tier 4
-- `UI_GATE_AUTH_HEADER` / `UI_GATE_AUTH_QUERY_PARAM` / `UI_GATE_AUTH_TOKEN` — optional auth for local/staging apps
-- `UI_GATE_MAX_GPU_WATTS` — optional GPU power-limit guard checked via `nvidia-smi` before `serve-int8`
+All runtime settings live in environment variables (see [`.env.example`](.env.example)):
+
+| Variable | Purpose |
+| :--- | :--- |
+| `UI_GATE_SYSTEMONE_URL` | System-One `/v1/systemone` scoring endpoint |
+| `UI_GATE_VLM_URL` / `UI_GATE_VLM_MODEL` | OpenAI-compatible multimodal endpoint for Tier 4 |
+| `UI_GATE_VLM_API_KEY` | Optional API key for the Tier 4 endpoint |
+| `UI_GATE_AUTH_HEADER` / `UI_GATE_AUTH_TOKEN` | Optional auth credentials for local or staging apps |
+| `UI_GATE_MAX_GPU_WATTS` | Optional NVML GPU power cap checked before `serve-int8` |
+
+## Extending with Plugins
+
+Implement `TierPlugin` (`name`, `order`, `run(sample, ctx) -> TierResult`) and load it with `UI_GATE_PLUGINS="my_pkg.checks:make_plugin"` or `TierRegistry.register(...)`.
 
 ## License
 
-MIT
+MIT.
