@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+PY="${UI_GATE_PYTHON:-}"
+if [ -z "$PY" ]; then
+  if [ -x "$ROOT/.venv/bin/python" ]; then
+    PY="$ROOT/.venv/bin/python"
+  elif [ -x "${XDG_DATA_HOME:-$HOME/.local/share}/ui-gate/.venv/bin/python" ]; then
+    PY="${XDG_DATA_HOME:-$HOME/.local/share}/ui-gate/.venv/bin/python"
+  else
+    PY="$(command -v python3)"
+  fi
+fi
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m ui_gate.cli "$@"

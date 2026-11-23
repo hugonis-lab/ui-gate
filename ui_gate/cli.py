@@ -1,0 +1,194 @@
+"""CLI entrypoint for ui-gate (run | compare | serve-int8)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .capture import capture_screens, parse_viewports
+from .config import GateConfig
+from .core import GateContext, TierRegistry, run_pipeline
+from .tiers import Tier1DomPlugin, Tier2PixelsPlugin, Tier3SystemOnePlugin, Tier4VlmPlugin
+from .tiers.tier4_vlm import judge_pairwise
+
+
+def build_default_registry(cfg: GateConfig) -> TierRegistry:
+    reg = (
+        TierRegistry()
+        .register(Tier1DomPlugin())
+        .register(Tier2PixelsPlugin())
+        .register(Tier3SystemOnePlugin())
+        .register(Tier4VlmPlugin())
+    )
+    if cfg.plugins:
+        reg.load_external(cfg.plugins)
+    return reg
+
+
+def _parse_clicks(spec: str) -> list[tuple[str, str]]:
+    """Parse 'chat:button[data-tab=chat],status:button[data-tab=status]'."""
+    if not spec.strip():
+        return []
+    out = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            slug, sel = item.split(":", 1)
+            out.append((slug.strip(), sel.strip()))
+        else:
+            out.append((item, ""))
+    return out
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = GateConfig()
+    out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="ui-gate-"))
+    viewports = parse_viewports(args.viewports)
+    clicks = _parse_clicks(args.tabs)
+    override_css = Path(args.override_css) if args.override_css else None
+
+    samples = capture_screens(
+        url=args.url,
+        out_dir=out_dir,
+        cfg=cfg,
+        viewports=viewports,
+        click_selectors=clicks,
+        override_css=override_css,
+        override_pattern=args.override_pattern,
+        settle_s=args.settle_s,
+    )
+    reg = build_default_registry(cfg)
+    ctx = GateContext(
+        config=cfg,
+        mode=args.mode,
+        media_root=Path(args.media_root) if args.media_root else None,
+    )
+    tiers = [t.strip() for t in args.tiers.split(",") if t.strip()] if args.tiers else None
+    report = run_pipeline(samples, reg, ctx, target_url=args.url, tiers=tiers)
+    data = report.to_dict()
+
+    if args.report_json:
+        Path(args.report_json).write_text(json.dumps(data, indent=2))
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(f"\nui-gate [{report.mode}] {args.url} -> {report.overall_verdict} ({report.elapsed_ms:.0f} ms)")
+        for s in report.samples:
+            parts = []
+            for name, r in s.tier_results.items():
+                parts.append(f"{name}={r.verdict}({r.elapsed_ms:.0f}ms)")
+            print(f"  {s.slug:28s} | " + "  ".join(parts))
+            for name, r in s.tier_results.items():
+                for f in r.findings:
+                    print(f"      [{name}] {f}")
+
+    return 0 if report.overall_verdict in ("PASS", "SKIP") else (2 if report.overall_verdict == "ABSTAIN" else 1)
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    cfg = GateConfig()
+    before_p, after_p = Path(args.before), Path(args.after)
+    pairs: list[tuple[str, Path, Path]] = []
+    if before_p.is_file() and after_p.is_file():
+        pairs.append((args.label or before_p.stem, before_p, after_p))
+    elif before_p.is_dir() and after_p.is_dir():
+        for bp in sorted(before_p.glob("*_norm.png")):
+            ap = after_p / bp.name
+            if ap.is_file():
+                pairs.append((bp.stem.replace("_norm", ""), bp, ap))
+    else:
+        raise SystemExit("Both 'before' and 'after' must be files or both directories")
+
+    results = [judge_pairwise(cfg, lbl, bp, ap) for lbl, bp, ap in pairs]
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for r in results:
+            print(f"  {r['label']:28s} -> {r['consensus']} (BA={r['pass1_before_after']}, AB={r['pass2_after_before']}, {r['elapsed_ms']}ms)")
+            print(f"      r1: {r['r1'].get('reason', r['r1'])}")
+            print(f"      r2: {r['r2'].get('reason', r['r2'])}")
+    return 0 if all(r["consensus"] != "BEFORE" for r in results) else 1
+
+
+def cmd_serve_int8(args: argparse.Namespace) -> int:
+    env = os.environ.copy()
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    env.setdefault("FLIDE_OPT_V2", "1")
+    env.setdefault("FLIDE_FUSED_FFN", "1")
+    env.setdefault("FLIDE_FUSED_RMS", "1")
+    env.setdefault("FLIDE_INT8_VISION", args.vit_mode)
+    if args.gpu is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
+
+    cmd = [
+        sys.executable, "-m", "ui_gate.engines.flide_int8_sm86", "serve",
+        "--model", args.model,
+        "--device", "cuda:0",
+        "--quantize", "fp8",
+        "--dtype", args.dtype,
+        "--budget", str(args.budget),
+        "--no-cuda-graphs",
+        "--session-cache-gb", "0",
+        "--gather-ms", "0",
+        "--no-meta",
+        "--host", args.host,
+        "--port", str(args.port),
+    ]
+    if args.media_root:
+        cmd.extend(["--media-root", args.media_root])
+    return subprocess.call(cmd, env=env)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ui-gate", description="Composable 4-tier automated UI design gate")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="Capture URL and run 4-tier UI gate")
+    r.add_argument("url", help="Target URL to audit")
+    r.add_argument("--mode", choices=["fast", "signoff"], default="fast", help="fast=Tiers 1-3 (+T4 on abstain/fail); signoff=always T4")
+    r.add_argument("--viewports", default="390x844,1280x800", help="Comma-separated WxH viewports")
+    r.add_argument("--tabs", default="", help="Comma-separated slug:css-selector clicks per viewport")
+    r.add_argument("--tiers", default="", help="Comma-separated tier names to run (default: all registered)")
+    r.add_argument("--override-css", default="", help="Local CSS file to inject over matching stylesheet via CDP Fetch")
+    r.add_argument("--override-pattern", default="*styles.css*", help="URL glob pattern for --override-css")
+    r.add_argument("--media-root", default="", help="Shared media root directory for Tier 3 zero-base64 reads")
+    r.add_argument("--out-dir", default="", help="Directory for captured screenshots")
+    r.add_argument("--report-json", default="", help="Optional path to save JSON report")
+    r.add_argument("--settle-s", type=float, default=2.0, help="Initial page settle delay (seconds)")
+    r.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
+    r.set_defaults(func=cmd_run)
+
+    c = sub.add_parser("compare", help="Run Tier 4 position-swapped pairwise comparison on before/after PNGs or dirs")
+    c.add_argument("before", help="Before PNG file or capture directory")
+    c.add_argument("after", help="After PNG file or capture directory")
+    c.add_argument("--label", default="", help="Screen label for single-file compare")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_compare)
+
+    s = sub.add_parser("serve-int8", help="Serve a System-One decision model with Ampere sm_86+ INT8 Flide plugin")
+    s.add_argument("--model", default=os.environ.get("UI_GATE_SYSTEMONE_MODEL", "OmniJev/OneJev1.6-4B"))
+    s.add_argument("--gpu", type=int, default=None, help="Isolate a specific CUDA GPU index via CUDA_VISIBLE_DEVICES")
+    s.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16"])
+    s.add_argument("--vit-mode", default="mlp", choices=["0", "graphs", "mlp", "full"])
+    s.add_argument("--budget", type=int, default=2048)
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8082)
+    s.add_argument("--media-root", default="")
+    s.set_defaults(func=cmd_serve_int8)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ui-gate"
+version = "0.1.0"
+description = "Composable 4-tier automated UI design gate (DOM/APCA + Pixel Math + Calibrated System-One + VLM Pairwise Sign-Off)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+flide = [
+    "flide>=0.1.20",
+    "torch>=2.12",
+    "torchvision",
+]
+
+[project.scripts]
+ui-gate = "ui_gate.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ui_gate*"]
