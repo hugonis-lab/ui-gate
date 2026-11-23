@@ -31,6 +31,9 @@ ui-gate compare ./before_caps ./after_caps
 
 # 5. Serve OneJev1.6-4B on a single 8 GB Ampere GPU (sm_86 INT8 plugin):
 ui-gate serve-int8 --model OmniJev/OneJev1.6-4B --gpu 0 --port 8082
+
+# 6. Scaffold a portable Forgejo Actions, GitHub Actions, or pre-push hook:
+ui-gate init-ci --target forgejo --dir ./my-pwa
 ```
 
 ## Extending with Custom Plugins
