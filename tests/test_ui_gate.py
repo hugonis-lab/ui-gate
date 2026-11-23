@@ -198,6 +198,33 @@ class TestUiGate(unittest.TestCase):
             self.assertEqual(rep.overall_verdict, "PASS")
             self.assertEqual(aggregate_verdict(["PASS", "SKIP"]), "PASS")
 
+    def test_init_ci_templates(self):
+        from ui_gate.cli import main as cli_main
+
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            rc1 = cli_main(["init-ci", "--target", "forgejo", "--dir", str(root), "--build-cmd", "make build"])
+            self.assertEqual(rc1, 0)
+            wf = root / ".forgejo/workflows/ui-gate.yaml"
+            self.assertTrue(wf.is_file())
+            txt = wf.read_text()
+            self.assertIn("make build", txt)
+            self.assertIn("ui-gate run", txt)
+
+            # Refuses overwrite without --force
+            rc_dup = cli_main(["init-ci", "--target", "forgejo", "--dir", str(root)])
+            self.assertEqual(rc_dup, 1)
+
+            rc2 = cli_main(["init-ci", "--target", "github", "--dir", str(root)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue((root / ".github/workflows/ui-gate.yaml").is_file())
+
+            rc3 = cli_main(["init-ci", "--target", "hook", "--dir", str(root)])
+            self.assertEqual(rc3, 0)
+            hook = root / ".githooks/pre-push-ui-gate.sh"
+            self.assertTrue(hook.is_file())
+            self.assertTrue(bool(hook.stat().st_mode & 0o111))
+
 
 if __name__ == "__main__":
     unittest.main()

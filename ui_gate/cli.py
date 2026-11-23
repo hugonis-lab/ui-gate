@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from .capture import capture_screens, parse_viewports
+from .ci_templates import render_ci_template
 from .config import GateConfig
 from .core import GateContext, TierRegistry, run_pipeline
 from .tiers import Tier1DomPlugin, Tier2PixelsPlugin, Tier3SystemOnePlugin, Tier4VlmPlugin
@@ -146,6 +147,25 @@ def cmd_serve_int8(args: argparse.Namespace) -> int:
     return subprocess.call(cmd, env=env)
 
 
+def cmd_init_ci(args: argparse.Namespace) -> int:
+    rel_path, content = render_ci_template(
+        args.target,
+        build_cmd=args.build_cmd,
+        serve_cmd=args.serve_cmd,
+        url=args.url,
+    )
+    dest = Path(args.dir).resolve() / rel_path
+    if dest.exists() and not args.force:
+        print(f"Refusing to overwrite existing {dest} (pass --force to replace)", file=sys.stderr)
+        return 1
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    if args.target == "hook":
+        dest.chmod(0o755)
+    print(f"Wrote {dest}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ui-gate", description="Composable 4-tier automated UI design gate")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -182,6 +202,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8082)
     s.add_argument("--media-root", default="")
     s.set_defaults(func=cmd_serve_int8)
+
+    ci = sub.add_parser("init-ci", help="Scaffold a portable Forgejo/GitHub workflow or pre-push hook")
+    ci.add_argument("--target", choices=["forgejo", "github", "hook"], default="forgejo")
+    ci.add_argument("--dir", default=".", help="Target repository root directory")
+    ci.add_argument("--build-cmd", default="npm ci && npm run build", help="Build command for CI workflow")
+    ci.add_argument(
+        "--serve-cmd",
+        default="npx vite preview --host 127.0.0.1 --port 4173 --strictPort",
+        help="Background preview server command for CI workflow",
+    )
+    ci.add_argument("--url", default="http://127.0.0.1:4173/", help="Loopback URL audited by ui-gate")
+    ci.add_argument("--force", action="store_true", help="Overwrite existing file if present")
+    ci.set_defaults(func=cmd_init_ci)
     return p
 
 
