@@ -1,4 +1,4 @@
-"""CLI entrypoint for ui-gate (run | compare | serve-int8)."""
+"""CLI entrypoint for ui-gate (run | flow | compare | serve-int8 | init-ci)."""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +13,8 @@ from .capture import capture_screens, parse_viewports
 from .ci_templates import render_ci_template
 from .config import GateConfig
 from .core import GateContext, TierRegistry, run_pipeline
+from .flows import FlowSpec, run_flow
+from .mermaid import render_flow_markdown_report
 from .tiers import Tier1DomPlugin, Tier2PixelsPlugin, Tier3SystemOnePlugin, Tier4VlmPlugin
 from .tiers.tier4_vlm import judge_pairwise
 
@@ -166,6 +168,54 @@ def cmd_init_ci(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_flow(args: argparse.Namespace) -> int:
+    cfg = GateConfig()
+    spec = FlowSpec.from_file(args.spec)
+    out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="ui-gate-flow-"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    report = run_flow(
+        spec=spec,
+        cfg=cfg,
+        out_dir=out_dir,
+        url_override=args.url or None,
+        viewport_override=args.viewport or None,
+        use_systemone=not args.no_systemone,
+    )
+    data = report.to_dict()
+    (out_dir / "flow_report.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    (out_dir / "flow_report.md").write_text(render_flow_markdown_report(report), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(
+            f"\nui-gate flow [{report.name}] {report.target_url} ({report.viewport[0]}x{report.viewport[1]}) "
+            f"-> {report.overall_verdict} ({report.total_duration_ms:.0f} ms, CLS={report.cls_total:.4f})"
+        )
+        for s in report.steps:
+            b_txt = f"/{s.budget_ms:.0f}ms" if (s.budget_ms is not None and s.budget_ms > 0) else ""
+            print(
+                f"  {s.index:02d}. [{s.status:4s}] {s.action:11s} {s.label:32s} "
+                f"+{s.t_ms:6.0f}ms (Δ{s.delta_ms:5.1f}ms{b_txt}, CLS+{s.cls_delta:.4f})"
+            )
+            if s.status == "FAIL" and s.detail:
+                print(f"      -> {s.detail}")
+        if report.systemone:
+            s1 = report.systemone
+            if s1.verdict == "SKIP":
+                reason = s1.findings[0] if s1.findings else "skipped"
+                print(f"  [systemone] SKIP ({reason})")
+            else:
+                print(
+                    f"  [systemone] {s1.verdict} (frames={s1.frames_sent}, mean={s1.mean_noul:.3f}, "
+                    f"friction={s1.primary_flow_friction}, {s1.elapsed_ms:.0f}ms)"
+                )
+        print(f"  reports: {out_dir / 'flow_report.md'} | {out_dir / 'flow_report.json'}")
+
+    return 0 if report.overall_verdict in ("PASS", "SKIP") else (2 if report.overall_verdict == "ABSTAIN" else 1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ui-gate", description="Composable 4-tier automated UI design gate")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -215,6 +265,15 @@ def build_parser() -> argparse.ArgumentParser:
     ci.add_argument("--url", default="http://127.0.0.1:4173/", help="Loopback URL audited by ui-gate")
     ci.add_argument("--force", action="store_true", help="Overwrite existing file if present")
     ci.set_defaults(func=cmd_init_ci)
+
+    fl = sub.add_parser("flow", help="Run a declarative UX flow with CDP latency/CLS budgets and Mermaid reports")
+    fl.add_argument("--spec", required=True, help="Path to declarative JSON flow spec")
+    fl.add_argument("--url", default="", help="Optional runtime URL override for the flow")
+    fl.add_argument("--viewport", default="", help="Viewport preset ('mobile', 'desktop') or 'WxH'")
+    fl.add_argument("--out", default="", help="Output directory for flow_report.json, flow_report.md, and keyframes")
+    fl.add_argument("--no-systemone", action="store_true", help="Skip multi-frame /v1/systemone temporal evaluation")
+    fl.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
+    fl.set_defaults(func=cmd_flow)
     return p
 
 
