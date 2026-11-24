@@ -293,6 +293,44 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     return best;
   };
 
+  // Hit-test-aware occlusion guard: two interactive elements only count as a
+  // real overlap when BOTH are exposed/unoccluded at their own centers. Elements
+  // hidden behind an opaque drawer/modal/backdrop scrim are transparent to the
+  // pair check because elementFromPoint at their center resolves to the
+  // overlay/scrim instead of the element itself. Layer is determined by the
+  // nearest positioned/fixed/sticky ancestor carrying a z-index (e.g. a drawer
+  // panel or floating popover); a center hit by the partner element is only
+  // accepted as "exposed" when both elements share the same top-most layer
+  // (same surface — e.g. a pull-tab overlapping an unoccluded button beneath
+  // it). A center hit by a partner living in a different layer (drawer vs
+  // page) does NOT count as exposure: the partner covers the underlying control
+  // but the control is visually hidden behind the overlay.
+  const layerRootOf = (el) => {
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if ((cs.position === 'fixed' || cs.position === 'absolute' || cs.position === 'sticky') && cs.zIndex !== 'auto') {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+  const hitAtCenter = (vr) => {
+    const cx = vr.left + vr.width / 2;
+    const cy = vr.top + vr.height / 2;
+    let hit = null;
+    try { hit = document.elementFromPoint(cx, cy); } catch (_) { hit = null; }
+    return hit;
+  };
+  const exposedAt = (it, other, sameLayer) => {
+    const hit = hitAtCenter(it.vr);
+    if (!hit) return false;
+    if (hit === it.el || it.el.contains(hit)) return true;
+    if (sameLayer && (hit === other.el || other.el.contains(hit))) return true;
+    return false;
+  };
+
   const overlaps = [];
   for (let i = 0; i < interactives.length; i++) {
     for (let j = i + 1; j < interactives.length; j++) {
@@ -302,6 +340,8 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
       const ix = Math.max(0, Math.min(a.vr.right, b.vr.right) - Math.max(a.vr.left, b.vr.left));
       const iy = Math.max(0, Math.min(a.vr.bottom, b.vr.bottom) - Math.max(a.vr.top, b.vr.top));
       if (ix * iy > CFG.maxOverlapAreaPx) {
+        const sameLayer = layerRootOf(a.el) === layerRootOf(b.el);
+        if (!exposedAt(a, b, sameLayer) || !exposedAt(b, a, sameLayer)) continue;
         overlaps.push({ a: labelOf(a.el), b: labelOf(b.el), area: Math.round(ix * iy) });
       }
     }

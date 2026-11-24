@@ -716,5 +716,127 @@ class TestUiGate(unittest.TestCase):
             srv.server_close()
 
 
+    def test_live_chromium_overlap_hit_test_occlusion(self):
+        """Tier 1 overlap detection must ignore pairs where one control is
+        occluded behind an opaque drawer/modal/backdrop scrim, while still
+        catching real same-layer partial overlaps."""
+        import shutil
+        from ui_gate.capture import capture_screens
+
+        cfg = GateConfig()
+        if not shutil.which(cfg.chromium_bin):
+            self.skipTest("Chromium binary not installed")
+
+        drawer_html = """<!doctype html><html><head><style>
+            body { margin: 0; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+            .header { display: flex; justify-content: space-between; padding: 16px 20px; }
+            .footer { position: fixed; bottom: 16px; left: 20px; }
+            button { min-width: 48px; min-height: 44px; padding: 8px 14px; background: #1a2438; color: #eef4ff; border: 1px solid #35476a; border-radius: 8px; }
+            .nav-scrim { position: fixed; inset: 0; z-index: 49; background: rgba(4, 7, 14, 0.85); pointer-events: auto; }
+            .nav-drawer { position: fixed; top: 0; bottom: 0; left: 0; width: 300px; z-index: 50; background: #10182a; border-right: 1px solid #35476a; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+        </style></head><body>
+            <header class="header"><button id="hdr-left" type="button">Home</button><button id="hdr-right" type="button">Settings</button></header>
+            <footer class="footer"><button id="foot-left" type="button">Footer</button></footer>
+            <div class="nav-scrim"></div>
+            <aside class="nav-drawer">
+                <button id="drawer-close" type="button">Close</button>
+                <button id="drawer-new" type="button">New</button>
+            </aside>
+        </body></html>"""
+
+        modal_html = """<!doctype html><html><head><style>
+            body { margin: 0; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+            .topbar { display: flex; gap: 12px; padding: 14px 20px; }
+            button { min-width: 48px; min-height: 44px; padding: 8px 14px; background: #1a2438; color: #eef4ff; border: 1px solid #35476a; border-radius: 8px; }
+            .scrim-modal { position: fixed; inset: 0; z-index: 10; background: rgba(4, 7, 14, 0.78); pointer-events: auto; }
+            .modal-sheet { position: fixed; top: 20px; left: 20px; right: 20px; bottom: 20px; z-index: 20; background: #10182a; border: 1px solid #35476a; border-radius: 14px; padding: 28px; display: flex; flex-direction: column; gap: 12px; }
+        </style></head><body>
+            <div class="topbar"><button id="topbar-home" type="button">Home</button><button id="topbar-cart" type="button">Cart</button></div>
+            <div class="scrim-modal"></div>
+            <div class="modal-sheet">
+                <h2>Delete session?</h2>
+                <button id="modal-cancel" type="button">Cancel</button>
+                <button id="modal-confirm" type="button">Confirm</button>
+            </div>
+        </body></html>"""
+
+        overlap_html = """<!doctype html><html><head><style>
+            body { margin: 0; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; position: relative; }
+            button { background: #1a2438; color: #eef4ff; border: 1px solid #35476a; border-radius: 8px; padding: 10px 16px; }
+            .big-btn { position: absolute; left: 40px; top: 120px; min-width: 160px; min-height: 44px; z-index: 1; }
+            .pull-tab { position: absolute; left: 160px; top: 112px; min-width: 44px; min-height: 28px; z-index: 2; padding: 4px 6px; }
+        </style></head><body>
+            <button id="big-btn" class="big-btn" type="button">Big button</button>
+            <button id="pull-tab" class="pull-tab" type="button">Tab</button>
+        </body></html>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = {
+                    "/drawer": drawer_html,
+                    "/modal": modal_html,
+                    "/overlap": overlap_html,
+                }.get(self.path, "<!doctype html><html><body>404</body></html>").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with TemporaryDirectory() as td:
+                root = Path(td)
+
+                # 1. Opaque slide-over drawer + scrim over underlying header/footer buttons
+                drawer_samples = capture_screens(
+                    f"{base_url}/drawer", root / "drawer", cfg, [(1280, 800, False)], settle_s=0.3,
+                )
+                self.assertEqual(
+                    len(drawer_samples), 1,
+                    [e for e in drawer_samples],
+                )
+                drawer_m = drawer_samples[0].dom_metrics
+                self.assertEqual(
+                    drawer_m.get("overlapCount", 0), 0,
+                    f"drawer: expected 0 overlaps, got {drawer_m.get('overlapCount')}: {drawer_m.get('overlaps')}",
+                )
+
+                # 2. Modal + backdrop scrim over underlying header buttons
+                modal_samples = capture_screens(
+                    f"{base_url}/modal", root / "modal", cfg, [(1280, 800, False)], settle_s=0.3,
+                )
+                modal_m = modal_samples[0].dom_metrics
+                self.assertEqual(
+                    modal_m.get("overlapCount", 0), 0,
+                    f"modal: expected 0 overlaps, got {modal_m.get('overlapCount')}: {modal_m.get('overlaps')}",
+                )
+
+                # 3. Two unoccluded same-layer buttons partially overlapping -> must still fail
+                overlap_samples = capture_screens(
+                    f"{base_url}/overlap", root / "overlap", cfg, [(1280, 800, False)], settle_s=0.3,
+                )
+                overlap_m = overlap_samples[0].dom_metrics
+                self.assertGreaterEqual(
+                    overlap_m.get("overlapCount", 0), 1,
+                    f"expected >= 1 same-layer overlap, got {overlap_m.get('overlapCount')}: {overlap_m.get('overlaps')}",
+                )
+                pair_text = " ".join(
+                    f"{o.get('a')}>{o.get('b')}" for o in (overlap_m.get("overlaps") or [])
+                )
+                self.assertIn("big-btn", pair_text)
+                self.assertIn("pull-tab", pair_text)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+
 if __name__ == "__main__":
     unittest.main()
