@@ -344,6 +344,80 @@ class TestUiGate(unittest.TestCase):
         self.assertIn("isClippedOverflow", js)
         self.assertIn("a.vr.right", js)
 
+    def test_tier1_console_error_gate_and_live_capture(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import shutil
+        from ui_gate.capture import capture_screens
+
+        # Deterministic unit verdict on consoleErrorCount
+        with TemporaryDirectory() as td:
+            p = _make_png(Path(td) / "s.png")
+            plugin = Tier1DomPlugin()
+            ctx = GateContext(config=GateConfig(max_console_errors=0))
+            bad = ScreenSample(
+                "s", "s", (390, 844), p, p,
+                {
+                    "docOverflowX": 0, "overlapCount": 0, "clippedCount": 0,
+                    "sub24Count": 0, "lowApcaCount": 0, "emojiCount": 0,
+                    "consoleErrorCount": 1,
+                    "consoleErrors": [{"source": "console", "text": "ReferenceError: boom"}],
+                },
+            )
+            res = plugin.run(bad, ctx)
+            self.assertEqual(res.verdict, "FAIL")
+            self.assertTrue(any("console/page error" in f for f in res.findings))
+
+            # Allowed threshold honors config
+            res_ok = plugin.run(bad, GateContext(config=GateConfig(max_console_errors=1)))
+            self.assertEqual(res_ok.verdict, "PASS")
+
+        # Live headless Chromium capture verifies real console.error & uncaught exception capture
+        cfg = GateConfig()
+        if not shutil.which(cfg.chromium_bin):
+            self.skipTest("Chromium not installed")
+
+        html = (
+            "<!doctype html><html><body><h1>Console Test</h1>"
+            "<script>console.error('synthetic-console-boom'); throw new Error('synthetic-uncaught');</script>"
+            "</body></html>"
+        )
+
+        class HtmlHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), HtmlHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/"
+            with TemporaryDirectory() as td:
+                samples = capture_screens(
+                    url=url,
+                    out_dir=Path(td),
+                    cfg=cfg,
+                    viewports=[(390, 844, True)],
+                    settle_s=0.4,
+                )
+                self.assertEqual(len(samples), 1)
+                m = samples[0].dom_metrics
+                self.assertGreaterEqual(m.get("consoleErrorCount", 0), 2)
+                joined = " ".join(e.get("text", "") for e in m.get("consoleErrors", []))
+                self.assertIn("synthetic-console-boom", joined)
+                res = Tier1DomPlugin().run(samples[0], GateContext(config=cfg))
+                self.assertEqual(res.verdict, "FAIL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

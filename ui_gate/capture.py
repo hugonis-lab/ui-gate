@@ -91,6 +91,37 @@ async def _capture_async(
             raise RuntimeError(f"Chromium CDP failed to start (binary={cfg.chromium_bin})")
 
         cid = 0
+        console_errors: list[dict[str, str]] = []
+
+        def record_cdp_event(msg: dict) -> None:
+            method = msg.get("method")
+            params = msg.get("params") or {}
+            if method == "Runtime.consoleAPICalled":
+                if str(params.get("type") or "").lower() == "error":
+                    parts: list[str] = []
+                    for arg in params.get("args") or []:
+                        if not isinstance(arg, dict):
+                            continue
+                        val = arg.get("value")
+                        if val is None:
+                            val = arg.get("description") or arg.get("unserializableValue") or arg.get("type")
+                        if val is not None:
+                            parts.append(str(val))
+                    text = " ".join(parts).strip()[:300] or "console.error"
+                    if len(console_errors) < 16:
+                        console_errors.append({"source": "console", "text": text})
+            elif method == "Runtime.exceptionThrown":
+                details = params.get("exceptionDetails") or {}
+                exc_obj = details.get("exception") or {}
+                text = str(
+                    exc_obj.get("description")
+                    or exc_obj.get("value")
+                    or details.get("text")
+                    or "Uncaught exception"
+                ).strip()[:300]
+                if len(console_errors) < 16:
+                    console_errors.append({"source": "exception", "text": text})
+
         async with websockets.connect(ws_url, max_size=50 * 1024 * 1024) as ws:
             async def handle_paused(msg: dict) -> None:
                 nonlocal cid
@@ -128,6 +159,8 @@ async def _capture_async(
                     if msg.get("method") == "Fetch.requestPaused":
                         await handle_paused(msg)
                         continue
+                    if "method" in msg:
+                        record_cdp_event(msg)
                     if msg.get("id") == my_id:
                         if "error" in msg:
                             raise RuntimeError(f"CDP {method} error: {msg['error']}")
@@ -141,6 +174,8 @@ async def _capture_async(
                         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=rem))
                         if msg.get("method") == "Fetch.requestPaused":
                             await handle_paused(msg)
+                        elif "method" in msg:
+                            record_cdp_event(msg)
                     except asyncio.TimeoutError:
                         pass
 
@@ -181,6 +216,8 @@ async def _capture_async(
                         {"expression": build_tier1_dom_probe_js(cfg.emoji_ignore_selector), "returnByValue": True},
                     )
                     dom_metrics = ev.get("result", {}).get("value", {}) or {}
+                    dom_metrics["consoleErrorCount"] = len(console_errors)
+                    dom_metrics["consoleErrors"] = list(console_errors[:10])
                     shot = await send("Page.captureScreenshot", {"format": "png"})
                     raw_path = out_dir / f"{slug}.png"
                     raw_path.write_bytes(base64.b64decode(shot["data"]))

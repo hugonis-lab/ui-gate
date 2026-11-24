@@ -328,6 +328,15 @@ class Tier1DomPlugin:
         if m.get("clippedCount", 0) > 0:
             hard_fail = True
             findings.append(f"{m['clippedCount']} silent clipped text node(s)")
+        if m.get("consoleErrorCount", 0) > ctx.config.max_console_errors:
+            hard_fail = True
+            err_preview = [
+                f"{item.get('source', 'console')}:{str(item.get('text', ''))[:80]}"
+                for item in (m.get("consoleErrors") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            detail = f": {' | '.join(err_preview)}" if err_preview else ""
+            findings.append(f"{m['consoleErrorCount']} console/page error(s){detail}")
         if not ctx.config.allow_emojis and m.get("emojiCount", 0) > 0:
             hard_fail = True
             sample_preview = [
