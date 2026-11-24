@@ -159,7 +159,7 @@ def build_tier1_dom_probe_js(
     min_modal_opacity: float = 0.90,
     min_modal_bg_alpha: float = 0.88,
     min_modal_backdrop_alpha: float = 0.35,
-    vertical_clip_tolerance_px: int = 2,
+    vertical_clip_tolerance_px: int = 1,
     max_overlap_area_px: int = 16,
 ) -> str:
     """Build full Tier 1 DOM probe JS with geometry, clipping, flex-shrink, modal opacity, APCA, and zero-emoji checks."""

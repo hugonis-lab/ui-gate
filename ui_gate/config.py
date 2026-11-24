@@ -43,7 +43,7 @@ class GateConfig:
     min_modal_opacity: float = float(os.environ.get("UI_GATE_MIN_MODAL_OPACITY", "0.90"))
     min_modal_bg_alpha: float = float(os.environ.get("UI_GATE_MIN_MODAL_BG_ALPHA", "0.88"))
     min_modal_backdrop_alpha: float = float(os.environ.get("UI_GATE_MIN_MODAL_BACKDROP_ALPHA", "0.35"))
-    vertical_clip_tolerance_px: int = int(os.environ.get("UI_GATE_VERTICAL_CLIP_TOLERANCE_PX", "2"))
+    vertical_clip_tolerance_px: int = int(os.environ.get("UI_GATE_VERTICAL_CLIP_TOLERANCE_PX", "1"))
     max_overlap_area_px: int = int(os.environ.get("UI_GATE_MAX_OVERLAP_PX", "16"))
     allow_emojis: bool = os.environ.get("UI_GATE_ALLOW_EMOJIS", "0").strip().lower() in ("1", "true", "yes")
     emoji_ignore_selector: str = os.environ.get("UI_GATE_EMOJI_IGNORE_SELECTOR", "").strip()
