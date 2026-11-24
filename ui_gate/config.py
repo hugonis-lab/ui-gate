@@ -49,6 +49,19 @@ class GateConfig:
     emoji_ignore_selector: str = os.environ.get("UI_GATE_EMOJI_IGNORE_SELECTOR", "").strip()
     max_console_errors: int = int(os.environ.get("UI_GATE_MAX_CONSOLE_ERRORS", "0"))
 
+    # Tier 1 deterministic runtime invariants (scroll stability, DOM churn, event idempotency)
+    runtime_checks: str = field(default_factory=lambda: os.environ.get("UI_GATE_RUNTIME_CHECKS", "").strip())
+    scroll_tolerance_px: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_SCROLL_TOLERANCE_PX", "2")))
+    scroll_target_px: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_SCROLL_TARGET_PX", "300")))
+    poll_ticks: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_POLL_TICKS", "2")))
+    poll_tick_ms: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_POLL_TICK_MS", "350")))
+    poll_trigger_expr: str = field(default_factory=lambda: os.environ.get("UI_GATE_POLL_TRIGGER_EXPR", "").strip())
+    max_dom_churn: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_DOM_CHURN", "0")))
+    dom_churn_ignore_selector: str = field(default_factory=lambda: os.environ.get("UI_GATE_DOM_CHURN_IGNORE_SELECTOR", "").strip())
+    idempotency_paste_selector: str = field(default_factory=lambda: os.environ.get("UI_GATE_IDEMPOTENCY_PASTE_SELECTOR", "").strip())
+    idempotency_attachment_selector: str = field(default_factory=lambda: os.environ.get("UI_GATE_IDEMPOTENCY_ATTACHMENT_SELECTOR", "").strip())
+    idempotency_click_selector: str = field(default_factory=lambda: os.environ.get("UI_GATE_IDEMPOTENCY_CLICK_SELECTOR", "").strip())
+
     # Tier 3 System-One (/v1/systemone) endpoint & selective abstention bands
     systemone_url: str = os.environ.get("UI_GATE_SYSTEMONE_URL", "http://127.0.0.1:8082")
     systemone_api_key: str = os.environ.get("UI_GATE_SYSTEMONE_API_KEY", "")

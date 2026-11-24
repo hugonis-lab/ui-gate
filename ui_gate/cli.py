@@ -15,7 +15,14 @@ from .config import GateConfig
 from .core import GateContext, TierRegistry, run_pipeline
 from .flows import FlowSpec, run_flow
 from .mermaid import render_flow_markdown_report
-from .tiers import Tier1DomPlugin, Tier2PixelsPlugin, Tier3SystemOnePlugin, Tier4VlmPlugin
+from .tiers import (
+    RuntimeChecksConfig,
+    Tier1DomPlugin,
+    Tier2PixelsPlugin,
+    Tier3SystemOnePlugin,
+    Tier4VlmPlugin,
+    parse_runtime_rules,
+)
 from .tiers.tier4_vlm import judge_pairwise
 
 
@@ -49,6 +56,37 @@ def _parse_clicks(spec: str) -> list[tuple[str, str]]:
     return out
 
 
+def _resolve_cli_runtime_checks(args: argparse.Namespace, cfg: GateConfig) -> tuple[RuntimeChecksConfig | None, bool]:
+    raw_spec = str(getattr(args, "runtime_checks", "") or "").strip()
+    if raw_spec.lower() in ("none", "off", "false", "0"):
+        return RuntimeChecksConfig(), True
+    base = RuntimeChecksConfig.from_gate_config(cfg)
+    overrides: dict[str, object] = {}
+    if raw_spec:
+        overrides["rules"] = parse_runtime_rules(raw_spec)
+    if getattr(args, "poll_ticks", None) is not None:
+        overrides["poll_ticks"] = int(args.poll_ticks)
+    if getattr(args, "poll_tick_ms", None) is not None:
+        overrides["poll_tick_ms"] = int(args.poll_tick_ms)
+    if getattr(args, "poll_trigger_expr", ""):
+        overrides["poll_trigger_expr"] = str(args.poll_trigger_expr)
+    if getattr(args, "scroll_tolerance_px", None) is not None:
+        overrides["scroll_tolerance_px"] = float(args.scroll_tolerance_px)
+    if getattr(args, "max_dom_churn", None) is not None:
+        overrides["max_dom_churn"] = int(args.max_dom_churn)
+    if getattr(args, "dom_churn_ignore_selector", ""):
+        overrides["dom_churn_ignore_selector"] = str(args.dom_churn_ignore_selector)
+    if getattr(args, "paste_selector", ""):
+        overrides["paste_selector"] = str(args.paste_selector)
+    if getattr(args, "attachment_selector", ""):
+        overrides["attachment_selector"] = str(args.attachment_selector)
+    if getattr(args, "click_selector", ""):
+        overrides["click_selector"] = str(args.click_selector)
+    if not overrides:
+        return None, False
+    return RuntimeChecksConfig.from_dict(overrides, base=base), False
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = GateConfig()
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="ui-gate-"))
@@ -57,6 +95,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     state_sweep = load_states_file(args.states_file) if args.states_file else None
     override_css = Path(args.override_css) if args.override_css else None
     display_url = redact_url(args.url)
+    rt_cfg, disable_rt = _resolve_cli_runtime_checks(args, cfg)
 
     samples = capture_screens(
         url=args.url,
@@ -68,6 +107,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         override_css=override_css,
         override_pattern=args.override_pattern,
         settle_s=args.settle_s,
+        runtime_checks=rt_cfg,
+        disable_runtime_checks=disable_rt,
     )
     reg = build_default_registry(cfg)
     ctx = GateContext(
@@ -85,7 +126,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
     else:
-        print(f"\nui-gate [{report.mode}] {display_url} -> {report.overall_verdict} ({report.elapsed_ms:.0f} ms)")
+        rt_summary = data.get("runtime_invariants") or {}
+        rt_txt = ""
+        if rt_summary:
+            rt_txt = " [" + " ".join(f"{k}={v}" for k, v in rt_summary.items()) + "]"
+        print(f"\nui-gate [{report.mode}] {display_url} -> {report.overall_verdict} ({report.elapsed_ms:.0f} ms){rt_txt}")
         for s in report.samples:
             parts = []
             for name, r in s.tier_results.items():
@@ -242,6 +287,20 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--out-dir", default="", help="Directory for captured screenshots")
     r.add_argument("--report-json", default="", help="Optional path to save JSON report")
     r.add_argument("--settle-s", type=float, default=2.0, help="Initial page settle delay (seconds)")
+    r.add_argument(
+        "--runtime-checks",
+        default="",
+        help="Tier-1 runtime invariants: 'all', 'none', or comma-separated scroll-stability,dom-churn,event-idempotency",
+    )
+    r.add_argument("--poll-ticks", type=int, default=None, help="Number of poll/telemetry ticks for UI-T1-SCROLL-STABILITY (default: 2)")
+    r.add_argument("--poll-tick-ms", type=int, default=None, help="Wait duration per poll tick in milliseconds (default: 350)")
+    r.add_argument("--poll-trigger-expr", default="", help="Optional JS expression triggering a synthetic telemetry refresh per tick")
+    r.add_argument("--scroll-tolerance-px", type=float, default=None, help="Max allowed |scrollTop delta| in px (default: 2)")
+    r.add_argument("--max-dom-churn", type=int, default=None, help="Max allowed childList added/removed nodes over unchanged poll cycle (default: 0)")
+    r.add_argument("--dom-churn-ignore-selector", default="", help="Optional CSS selector excluded from UI-T1-DOM-CHURN")
+    r.add_argument("--paste-selector", default="", help="Optional target CSS selector for UI-T1-EVENT-IDEMPOTENCY synthetic paste")
+    r.add_argument("--attachment-selector", default="", help="Optional attachment item CSS selector for paste idempotency count")
+    r.add_argument("--click-selector", default="", help="Optional target CSS selector for UI-T1-EVENT-IDEMPOTENCY synthetic click")
     r.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
     r.set_defaults(func=cmd_run)
 

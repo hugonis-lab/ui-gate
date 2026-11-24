@@ -19,6 +19,17 @@ from PIL import Image
 from .config import GateConfig
 from .core import ScreenSample
 from .tiers.tier1_dom import build_tier1_dom_probe_js
+from .tiers.tier1_runtime import (
+    RULE_DOM_CHURN,
+    RULE_EVENT_IDEMPOTENCY,
+    RULE_SCROLL_STABILITY,
+    RUNTIME_INIT_INSTRUMENTATION_JS,
+    RuntimeChecksConfig,
+    build_dom_churn_probe_js,
+    build_event_idempotency_probe_js,
+    build_scroll_stability_probe_js,
+    summarize_runtime_metrics,
+)
 
 _KEY_SPECS: dict[str, tuple[str, int, str]] = {
     "Enter": ("Enter", 13, "\r"),
@@ -195,6 +206,7 @@ class StateSpec:
     close_actions: tuple[StateAction, ...] = ()
     optional: bool = False
     viewports: tuple[str, ...] = ()
+    runtime_checks: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], index: int = 1) -> "StateSpec":
@@ -238,6 +250,8 @@ class StateSpec:
 
         vps_raw = data.get("viewports") or []
         vps = tuple(str(v).strip().lower() for v in vps_raw if str(v).strip())
+        raw_rt = data.get("runtime_checks")
+        rt_dict = dict(raw_rt) if isinstance(raw_rt, dict) else None
 
         return cls(
             name=name,
@@ -249,6 +263,7 @@ class StateSpec:
             close_actions=tuple(close_actions),
             optional=bool(data.get("optional", False)),
             viewports=vps,
+            runtime_checks=rt_dict,
         )
 
 
@@ -259,6 +274,8 @@ class StateSweepConfig:
     states: tuple[StateSpec, ...] = ()
     include_default: bool = True
     default_label: str = "default"
+    runtime_checks: dict[str, Any] | None = None
+    default_runtime_checks: dict[str, Any] | None = None
 
     @classmethod
     def from_obj(cls, data: Any) -> "StateSweepConfig":
@@ -266,17 +283,29 @@ class StateSweepConfig:
             raw_states = data
             include_default = True
             default_label = "default"
+            rt_dict = None
+            default_rt_dict = None
         elif isinstance(data, dict):
             raw_states = data.get("states")
             if not isinstance(raw_states, list):
                 raise ValueError("States config object must contain a 'states' list")
             include_default = bool(data.get("include_default", True))
             default_label = str(data.get("default_label", "default")).strip() or "default"
+            raw_rt = data.get("runtime_checks")
+            rt_dict = dict(raw_rt) if isinstance(raw_rt, dict) else None
+            raw_def_rt = data.get("default_runtime_checks")
+            default_rt_dict = dict(raw_def_rt) if isinstance(raw_def_rt, dict) else None
         else:
             raise ValueError("States config must be a JSON list or an object with a 'states' list")
 
         specs = tuple(StateSpec.from_dict(item, index=i) for i, item in enumerate(raw_states, start=1))
-        return cls(states=specs, include_default=include_default, default_label=default_label)
+        return cls(
+            states=specs,
+            include_default=include_default,
+            default_label=default_label,
+            runtime_checks=rt_dict,
+            default_runtime_checks=default_rt_dict,
+        )
 
 
 def load_states_file(path: str | Path) -> StateSweepConfig:
@@ -336,6 +365,8 @@ async def _capture_async(
     override_css: Path | None,
     override_pattern: str,
     settle_s: float,
+    runtime_checks: RuntimeChecksConfig | None = None,
+    disable_runtime_checks: bool = False,
 ) -> list[ScreenSample]:
     import websockets
 
@@ -343,6 +374,29 @@ async def _capture_async(
     css_b64 = base64.b64encode(override_css.read_bytes()).decode("ascii") if override_css else None
     nav_url = _apply_auth_query(url, cfg.auth_query_param, cfg.auth_token)
     probe_js = _build_probe_for_cfg(cfg)
+
+    base_rt = RuntimeChecksConfig() if disable_runtime_checks else (
+        runtime_checks if runtime_checks is not None else RuntimeChecksConfig.from_gate_config(cfg)
+    )
+    sweep_rt = base_rt if (disable_runtime_checks or state_sweep is None) else RuntimeChecksConfig.from_dict(
+        state_sweep.runtime_checks,
+        base=base_rt,
+    )
+
+    def _resolve_state_rt(state_override: dict[str, Any] | None = None) -> RuntimeChecksConfig:
+        if disable_runtime_checks:
+            return RuntimeChecksConfig()
+        return RuntimeChecksConfig.from_dict(state_override, base=sweep_rt)
+
+    any_runtime_enabled = False
+    if not disable_runtime_checks:
+        if sweep_rt.enabled:
+            any_runtime_enabled = True
+        elif state_sweep is not None:
+            if RuntimeChecksConfig.from_dict(state_sweep.default_runtime_checks, base=sweep_rt).enabled:
+                any_runtime_enabled = True
+            elif any(RuntimeChecksConfig.from_dict(st.runtime_checks, base=sweep_rt).enabled for st in state_sweep.states):
+                any_runtime_enabled = True
 
     port = _free_port()
     first_w, first_h, _ = viewports[0]
@@ -603,6 +657,48 @@ async def _capture_async(
 
                 return True
 
+            async def run_runtime_invariants(rt_cfg: RuntimeChecksConfig) -> dict[str, Any]:
+                if not rt_cfg.enabled:
+                    return {}
+                results: dict[str, Any] = {}
+                if rt_cfg.has_rule(RULE_DOM_CHURN):
+                    try:
+                        res = await eval_js(build_dom_churn_probe_js(rt_cfg), await_promise=True)
+                        results[RULE_DOM_CHURN] = res if isinstance(res, dict) else {
+                            "rule": RULE_DOM_CHURN, "verdict": "FAIL", "error": "Invalid probe result",
+                        }
+                    except Exception as exc:
+                        results[RULE_DOM_CHURN] = {
+                            "rule": RULE_DOM_CHURN, "verdict": "FAIL", "addedNodes": 0, "removedNodes": 0,
+                            "totalChurn": 0, "error": str(exc),
+                        }
+                if rt_cfg.has_rule(RULE_SCROLL_STABILITY):
+                    try:
+                        res = await eval_js(build_scroll_stability_probe_js(rt_cfg), await_promise=True)
+                        results[RULE_SCROLL_STABILITY] = res if isinstance(res, dict) else {
+                            "rule": RULE_SCROLL_STABILITY, "verdict": "FAIL", "violationCount": 1,
+                            "error": "Invalid probe result",
+                        }
+                    except Exception as exc:
+                        results[RULE_SCROLL_STABILITY] = {
+                            "rule": RULE_SCROLL_STABILITY, "verdict": "FAIL", "violationCount": 1,
+                            "scrollViolations": [{"el": "probe", "error": str(exc)}], "error": str(exc),
+                        }
+                if rt_cfg.has_rule(RULE_EVENT_IDEMPOTENCY):
+                    try:
+                        res = await eval_js(build_event_idempotency_probe_js(rt_cfg), await_promise=True)
+                        results[RULE_EVENT_IDEMPOTENCY] = res if isinstance(res, dict) else {
+                            "rule": RULE_EVENT_IDEMPOTENCY, "verdict": "FAIL", "violationCount": 1,
+                            "error": "Invalid probe result",
+                        }
+                    except Exception as exc:
+                        results[RULE_EVENT_IDEMPOTENCY] = {
+                            "rule": RULE_EVENT_IDEMPOTENCY, "verdict": "FAIL", "violationCount": 1,
+                            "violations": [{"kind": "probe_error", "target": "probe", "error": str(exc)}],
+                            "error": str(exc),
+                        }
+                return summarize_runtime_metrics(results)
+
             async def capture_one(
                 idx_num: int,
                 tab_slug: str,
@@ -612,6 +708,7 @@ async def _capture_async(
                 err_slice_start: int = 0,
                 state_name: str = "",
                 action_error: str = "",
+                state_rt: RuntimeChecksConfig | None = None,
             ) -> ScreenSample:
                 slug = f"{idx_num:02d}-{tab_slug}-{vw}x{vh}"
                 ev = await send(
@@ -619,9 +716,6 @@ async def _capture_async(
                     {"expression": probe_js, "returnByValue": True},
                 )
                 dom_metrics = ev.get("result", {}).get("value", {}) or {}
-                relevant_errs = console_errors[err_slice_start:]
-                dom_metrics["consoleErrorCount"] = len(relevant_errs)
-                dom_metrics["consoleErrors"] = list(relevant_errs[:10])
                 if state_name:
                     dom_metrics["stateName"] = state_name
                 if action_error:
@@ -637,6 +731,16 @@ async def _capture_async(
                     norm_path = out_dir / f"{slug}_norm.png"
                     rgb.save(norm_path, format="PNG", compress_level=1)
 
+                effective_rt = state_rt if state_rt is not None else sweep_rt
+                if effective_rt.enabled and not action_error:
+                    rt_metrics = await run_runtime_invariants(effective_rt)
+                    if rt_metrics:
+                        dom_metrics.update(rt_metrics)
+
+                relevant_errs = console_errors[err_slice_start:]
+                dom_metrics["consoleErrorCount"] = len(relevant_errs)
+                dom_metrics["consoleErrors"] = list(relevant_errs[:10])
+
                 return ScreenSample(
                     slug=slug,
                     label=label,
@@ -650,6 +754,11 @@ async def _capture_async(
             await send("Runtime.enable")
             await send("Network.enable")
             await send("Network.setCacheDisabled", {"cacheDisabled": True})
+            if any_runtime_enabled:
+                await send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": RUNTIME_INIT_INSTRUMENTATION_JS},
+                )
             if cfg.auth_header and cfg.auth_token:
                 await send("Network.setExtraHTTPHeaders", {"headers": {cfg.auth_header: cfg.auth_token}})
             if css_b64 is not None:
@@ -683,6 +792,7 @@ async def _capture_async(
                                 vh,
                                 err_slice_start=0 if idx == 1 else len(console_errors),
                                 state_name=state_sweep.default_label,
+                                state_rt=_resolve_state_rt(state_sweep.default_runtime_checks),
                             )
                         )
                     for st in state_sweep.states:
@@ -718,6 +828,7 @@ async def _capture_async(
                                     err_slice_start=err_start,
                                     state_name=st.name,
                                     action_error=action_error,
+                                    state_rt=_resolve_state_rt(st.runtime_checks),
                                 )
                             )
 
@@ -774,6 +885,8 @@ def capture_screens(
     override_css: Path | None = None,
     override_pattern: str = "*styles.css*",
     settle_s: float = 2.0,
+    runtime_checks: RuntimeChecksConfig | None = None,
+    disable_runtime_checks: bool = False,
 ) -> list[ScreenSample]:
     return asyncio.run(
         _capture_async(
@@ -786,5 +899,7 @@ def capture_screens(
             override_css=override_css,
             override_pattern=override_pattern,
             settle_s=settle_s,
+            runtime_checks=runtime_checks,
+            disable_runtime_checks=disable_runtime_checks,
         )
     )

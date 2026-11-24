@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..core import GateContext, ScreenSample, TierResult
+from .tier1_runtime import evaluate_runtime_invariants
 
 
 def apca_lc(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
@@ -836,6 +837,18 @@ class Tier1DomPlugin:
         if m.get("lowApcaCount", 0) > 5:
             warn = True
             findings.append(f"{m['lowApcaCount']} text node(s) below APCA Lc threshold")
+
+        rt_fail, rt_findings, rt_rules = evaluate_runtime_invariants(
+            m,
+            max_dom_churn=ctx.config.max_dom_churn,
+            scroll_tolerance_px=ctx.config.scroll_tolerance_px,
+        )
+        if rt_fail:
+            hard_fail = True
+        if rt_findings:
+            findings.extend(rt_findings)
+        if any(v != "SKIP" for v in rt_rules.values()):
+            m = {**m, "runtimeRules": rt_rules}
 
         verdict = "FAIL" if hard_fail else ("ABSTAIN" if warn else "PASS")
         return TierResult(

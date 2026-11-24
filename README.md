@@ -31,6 +31,9 @@ ui-gate run http://localhost:3000 --mode signoff \
 
 ui-gate run http://localhost:3000 --tiers tier1_dom \
   --states-file ./tests/ui-gate-states.json
+
+ui-gate run http://localhost:3000 --tiers tier1_dom \
+  --runtime-checks all --poll-ticks 2 --poll-tick-ms 350
 ```
 
 Test a local stylesheet against a live app without rebuilding, then judge before vs. after:
@@ -50,7 +53,7 @@ ui-gate init-ci --target forgejo --dir ./my-pwa
 
 | Tier | Method | What It Catches |
 | :--- | :--- | :--- |
-| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, vertical text/box clipping, flex-shrink collapse, modal/drawer opacity & backdrop bleed-through, modal APCA contrast, overlapping boxes, interactive state sweeps (`--states-file`), console/JS errors, rendered UI emojis, small touch targets, and APCA contrast failures |
+| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, vertical text/box clipping, flex-shrink collapse, modal/drawer opacity & backdrop bleed-through, modal APCA contrast, overlapping boxes, interactive state sweeps (`--states-file`), deterministic runtime invariants (`UI-T1-SCROLL-STABILITY`, `UI-T1-DOM-CHURN`, `UI-T1-EVENT-IDEMPOTENCY`), console/JS errors, rendered UI emojis, small touch targets, and APCA contrast failures |
 | **Tier 2** | Deterministic pixel math | Edge-density clutter, luminance entropy, and top-5% visual saliency focus |
 | **Tier 3** | System-One decision model | Calibrated `PASS` / `ABSTAIN` / `FAIL` scoring via `/v1/systemone` (e.g., `OneJev1.6-4B`) |
 | **Tier 4** | Vision LLM sign-off | Deep critique on abstentions, final sign-off, and position-swapped Before vs. After comparisons |
@@ -69,6 +72,10 @@ All runtime settings live in environment variables (see [`.env.example`](.env.ex
 | `UI_GATE_AUTH_HEADER` / `UI_GATE_AUTH_TOKEN` | Optional auth credentials for local or staging apps |
 | `UI_GATE_ALLOW_EMOJIS` | Set to `1` only to opt out of the default zero-emoji Tier 1 DOM gate |
 | `UI_GATE_EMOJI_IGNORE_SELECTOR` | Optional CSS selector excluding user-authored content containers from DOM emoji checks |
+| `UI_GATE_RUNTIME_CHECKS` | Enable Tier-1 runtime invariants (`all`, `none`, or comma-separated `scroll-stability,dom-churn,event-idempotency`) |
+| `UI_GATE_SCROLL_TOLERANCE_PX` | Maximum allowed `|scrollTop delta|` across poll ticks for `UI-T1-SCROLL-STABILITY` (default `2`) |
+| `UI_GATE_POLL_TICKS` / `UI_GATE_POLL_TICK_MS` | Poll tick count (default `2`) and per-tick wait duration in ms (default `350`) |
+| `UI_GATE_MAX_DOM_CHURN` / `UI_GATE_DOM_CHURN_IGNORE_SELECTOR` | Maximum allowed `childList` node churn (default `0`) and optional CSS ignore selector for `UI-T1-DOM-CHURN` |
 | `UI_GATE_MAX_GPU_WATTS` | Optional NVML GPU power cap checked before `serve-int8` |
 
 ## Extending with Plugins

@@ -57,7 +57,19 @@ class GateReport:
     samples: list[ScreenSample]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        rule_buckets: dict[str, list[str]] = {}
+        for s in self.samples:
+            t1 = s.tier_results.get("tier1_dom")
+            if t1 and isinstance(t1.metrics, dict):
+                rules = t1.metrics.get("runtimeRules")
+                if isinstance(rules, dict):
+                    for rule_id, verdict in rules.items():
+                        rule_buckets.setdefault(str(rule_id), []).append(str(verdict))
+        runtime_invariants = {
+            rule_id: aggregate_verdict(verdicts)
+            for rule_id, verdicts in rule_buckets.items()
+        }
+        out: dict[str, Any] = {
             "mode": self.mode,
             "target_url": self.target_url,
             "overall_verdict": self.overall_verdict,
@@ -83,6 +95,9 @@ class GateReport:
                 for s in self.samples
             ],
         }
+        if runtime_invariants:
+            out["runtime_invariants"] = runtime_invariants
+        return out
 
 
 class TierRegistry:
