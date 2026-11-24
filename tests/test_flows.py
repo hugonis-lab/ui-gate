@@ -202,11 +202,15 @@ class TestFlows(unittest.TestCase):
 
     def test_resolve_viewport(self):
         self.assertEqual(resolve_viewport("mobile"), (374, 812, True))
+        self.assertEqual(resolve_viewport("fold-cover"), (374, 844, True))
+        self.assertEqual(resolve_viewport("fold-inner"), (768, 720, True))
+        self.assertEqual(resolve_viewport("tablet"), (820, 1180, True))
+        self.assertEqual(resolve_viewport("tablet-landscape"), (1024, 768, False))
         self.assertEqual(resolve_viewport("desktop"), (1280, 800, False))
         self.assertEqual(resolve_viewport("390x844"), (390, 844, True))
         self.assertEqual(resolve_viewport("1440x900"), (1440, 900, False))
         with self.assertRaises(ValueError):
-            resolve_viewport("tablet")
+            resolve_viewport("unknown-device")
 
     def test_url_and_text_token_redaction(self):
         raw = "http://127.0.0.1:8480/app?token=abc123SECRET&tab=chat&api_key=xyz987&my_secret=foo#access_token=bar"

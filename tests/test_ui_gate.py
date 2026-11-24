@@ -836,6 +836,207 @@ class TestUiGate(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_parse_foldable_and_tablet_viewport_presets(self):
+        self.assertEqual(
+            parse_viewports("fold-cover,fold-inner,tablet,tablet-landscape,desktop"),
+            [
+                (374, 844, True),
+                (768, 720, True),
+                (820, 1180, True),
+                (1024, 768, False),
+                (1280, 800, False),
+            ],
+        )
+        self.assertEqual(
+            parse_viewports("foldable-tablet"),
+            [
+                (374, 844, True),
+                (768, 720, True),
+                (820, 1180, True),
+                (1024, 768, False),
+                (1280, 800, False),
+            ],
+        )
+        # Deduplicates overlapping presets and explicit dimensions in order
+        self.assertEqual(
+            parse_viewports("foldable,374x844,tablet-portrait,820x1180"),
+            [(374, 844, True), (820, 1180, True)],
+        )
+        with self.assertRaises(ValueError):
+            parse_viewports("not-a-viewport")
+
+    def test_tier1_dom_element_level_overflow_and_clipping_reports(self):
+        with TemporaryDirectory() as td:
+            p = _make_png(Path(td) / "s.png")
+            ctx = GateContext(config=GateConfig())
+            plug = Tier1DomPlugin()
+            base = {
+                "docOverflowX": 0,
+                "overlapCount": 0,
+                "clippedCount": 0,
+                "verticalClippedCount": 0,
+                "flexShrinkCount": 0,
+                "modalIssueCount": 0,
+                "modalLowApcaCount": 0,
+                "sub24Count": 0,
+                "lowApcaCount": 0,
+                "emojiCount": 0,
+                "consoleErrorCount": 0,
+            }
+
+            s_ovf = ScreenSample(
+                "ovf",
+                "ovf",
+                (374, 844),
+                p,
+                p,
+                {
+                    **base,
+                    "docOverflowX": 126,
+                    "overflowCount": 1,
+                    "overflowSample": [{"el": "div#wide-card.panel", "right": 500, "vw": 374, "overflowPx": 126}],
+                },
+            )
+            r_ovf = plug.run(s_ovf, ctx)
+            self.assertEqual(r_ovf.verdict, "FAIL")
+            self.assertTrue(any("div#wide-card.panel" in f and "+126px" in f for f in r_ovf.findings), r_ovf.findings)
+
+            s_hclip = ScreenSample(
+                "hclip",
+                "hclip",
+                (374, 844),
+                p,
+                p,
+                {
+                    **base,
+                    "clippedCount": 1,
+                    "clippedSample": [{"el": 'button#run-btn("Run Check")', "scrollW": 140, "clientW": 72}],
+                },
+            )
+            r_hclip = plug.run(s_hclip, ctx)
+            self.assertEqual(r_hclip.verdict, "FAIL")
+            self.assertTrue(any("button#run-btn" in f and "140>72px" in f for f in r_hclip.findings), r_hclip.findings)
+
+            s_flex_x = ScreenSample(
+                "flexx",
+                "flexx",
+                (768, 720),
+                p,
+                p,
+                {
+                    **base,
+                    "flexShrinkCount": 1,
+                    "flexShrinkSample": [{"el": "button#tab-backlog", "axis": "x", "scrollW": 128, "clientW": 60, "flexShrink": 1}],
+                },
+            )
+            r_flex_x = plug.run(s_flex_x, ctx)
+            self.assertEqual(r_flex_x.verdict, "FAIL")
+            self.assertTrue(any("button#tab-backlog" in f and "axis=x" in f and "128>60px" in f for f in r_flex_x.findings), r_flex_x.findings)
+
+    def test_live_chromium_foldable_tablet_overflow_clipping_and_flex_shrink_gate(self):
+        import shutil
+        from ui_gate.capture import capture_screens
+
+        cfg = GateConfig()
+        if not shutil.which(cfg.chromium_bin):
+            self.skipTest("Chromium binary not installed")
+
+        clean_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+            * { box-sizing: border-box; }
+            body { margin: 0; padding: 14px; background: #0c1220; color: #eef4ff; font: 15px/1.45 sans-serif; }
+            .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+            .toolbar button { flex: 0 0 auto; min-height: 44px; padding: 8px 14px; background: #18233a; color: #eef4ff; border: 1px solid #35476a; border-radius: 8px; }
+            .card { background: #131c31; border: 1px solid #2b3a55; border-radius: 10px; padding: 12px; overflow-wrap: anywhere; }
+        </style></head><body>
+            <div class="toolbar">
+                <button id="btn-tasks" type="button">Backlog Queue</button>
+                <button id="btn-audit" type="button">Audit Trail</button>
+            </div>
+            <div class="card">
+                <h1>Responsive Panel</h1>
+                <p>Clean wrapping content across foldable cover, unfolded inner, portrait tablet, and landscape tablet widths.</p>
+            </div>
+        </body></html>"""
+
+        # Clean on 1280px desktop, but breaks on foldable (374px) and narrow tablet widths:
+        # 1) #wide-strip overflows 374px viewport horizontally
+        # 2) #vclip-summary clips vertically inside overflow:hidden
+        # 3) #flex-crushed-btn flex-shrinks horizontally below its text width in a constrained flex row
+        broken_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+            * { box-sizing: border-box; }
+            body { margin: 0; padding: 12px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+            #wide-strip { width: 520px; padding: 10px; background: #18233a; margin-bottom: 10px; }
+            #vclip-summary { height: 18px; overflow-y: hidden; background: #131c31; margin-bottom: 10px; }
+            .row { display: flex; width: 220px; gap: 6px; }
+            .row button { min-height: 44px; padding: 6px 8px; background: #18233a; color: #eef4ff; border: 1px solid #35476a; white-space: nowrap; }
+            #fixed-sib { flex: 0 0 150px; }
+            #flex-crushed-btn { flex: 1 1 60px; min-width: 0; overflow: hidden; }
+        </style></head><body>
+            <div id="wide-strip">Wide unscrollable table header exceeding narrow foldable width</div>
+            <div id="vclip-summary">First line of task status<br>Second clipped line hidden below fold</div>
+            <div class="row">
+                <button id="fixed-sib" type="button">Primary Action</button>
+                <button id="flex-crushed-btn" type="button">Configure Deployment Pipeline</button>
+            </div>
+        </body></html>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = (clean_html if self.path == "/clean" else broken_html).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with TemporaryDirectory() as td:
+                root = Path(td)
+                plug = Tier1DomPlugin()
+                ctx = GateContext(config=cfg)
+
+                clean_vps = parse_viewports("fold-cover,fold-inner,tablet,tablet-landscape")
+                clean_samples = capture_screens(
+                    f"{base_url}/clean", root / "clean", cfg, clean_vps, settle_s=0.25,
+                )
+                self.assertEqual(len(clean_samples), 4)
+                for s in clean_samples:
+                    r = plug.run(s, ctx)
+                    self.assertEqual(r.verdict, "PASS", f"{s.slug}: {r.findings} metrics={s.dom_metrics}")
+                    self.assertEqual(s.dom_metrics.get("docOverflowX"), 0)
+                    self.assertEqual(s.dom_metrics.get("clippedCount"), 0)
+                    self.assertEqual(s.dom_metrics.get("verticalClippedCount"), 0)
+                    self.assertEqual(s.dom_metrics.get("flexShrinkCount"), 0)
+
+                bad_samples = capture_screens(
+                    f"{base_url}/broken", root / "broken", cfg, parse_viewports("fold-cover"), settle_s=0.25,
+                )
+                bad_m = bad_samples[0].dom_metrics
+                bad_res = plug.run(bad_samples[0], ctx)
+                self.assertEqual(bad_res.verdict, "FAIL")
+                self.assertGreater(bad_m.get("docOverflowX", 0), 0)
+                self.assertTrue(
+                    any("wide-strip" in str(item.get("el", "")) for item in (bad_m.get("overflowSample") or [])),
+                    bad_m.get("overflowSample"),
+                )
+                self.assertGreaterEqual(bad_m.get("verticalClippedCount", 0), 1)
+                self.assertGreaterEqual(bad_m.get("clippedCount", 0), 1)
+                self.assertGreaterEqual(bad_m.get("flexShrinkCount", 0), 1)
+                joined = " ".join(bad_res.findings)
+                self.assertIn("wide-strip", joined)
+                self.assertIn("vclip-summary", joined)
+                self.assertIn("flex-crushed-btn", joined)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 
 if __name__ == "__main__":

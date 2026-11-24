@@ -321,13 +321,56 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+DEFAULT_FOLDABLE_TABLET_VIEWPORTS = "374x844,768x720,820x1180,1024x768,1280x800"
+
+VIEWPORT_PRESETS: dict[str, tuple[int, int, bool]] = {
+    "mobile": (390, 844, True),
+    "fold-cover": (374, 844, True),
+    "foldable": (374, 844, True),
+    "foldable-folded": (374, 844, True),
+    "fold-inner": (768, 720, True),
+    "foldable-unfolded": (768, 720, True),
+    "tablet": (820, 1180, True),
+    "tablet-portrait": (820, 1180, True),
+    "tablet-landscape": (1024, 768, False),
+    "desktop": (1280, 800, False),
+}
+
+VIEWPORT_BUNDLES: dict[str, tuple[str, ...]] = {
+    "foldable-tablet": ("fold-cover", "fold-inner", "tablet-portrait", "tablet-landscape", "desktop"),
+    "responsive": ("fold-cover", "fold-inner", "tablet-portrait", "tablet-landscape", "desktop"),
+}
+
+
 def parse_viewports(spec: str) -> list[tuple[int, int, bool]]:
-    """Parse '390x844,1280x800' -> [(390, 844, True), (1280, 800, False)]."""
-    out = []
-    for item in (s.strip() for s in spec.split(",") if s.strip()):
-        w_s, _, h_s = item.lower().partition("x")
+    """Parse '390x844,1280x800' or named presets ('fold-cover,fold-inner,tablet,desktop', 'foldable-tablet')."""
+    out: list[tuple[int, int, bool]] = []
+    seen: set[tuple[int, int, bool]] = set()
+
+    def _add(vp: tuple[int, int, bool]) -> None:
+        if vp not in seen:
+            seen.add(vp)
+            out.append(vp)
+
+    for raw_item in (s.strip() for s in spec.split(",") if s.strip()):
+        key = raw_item.lower()
+        if key in VIEWPORT_BUNDLES:
+            for preset_name in VIEWPORT_BUNDLES[key]:
+                _add(VIEWPORT_PRESETS[preset_name])
+            continue
+        if key in VIEWPORT_PRESETS:
+            _add(VIEWPORT_PRESETS[key])
+            continue
+        w_s, sep, h_s = key.partition("x")
+        if not sep:
+            valid = sorted((*VIEWPORT_PRESETS.keys(), *VIEWPORT_BUNDLES.keys()))
+            raise ValueError(f"Invalid viewport {raw_item!r}; expected WxH or preset ({', '.join(valid)})")
         w, h = int(w_s), int(h_s)
-        out.append((w, h, w < 900))
+        if w <= 0 or h <= 0:
+            raise ValueError(f"Viewport dimensions must be positive: {raw_item!r}")
+        _add((w, h, w < 900))
+    if not out:
+        raise ValueError("At least one viewport is required")
     return out
 
 
@@ -340,7 +383,7 @@ def _apply_auth_query(url: str, param: str, token: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(qs), parts.fragment))
 
 
-def _build_probe_for_cfg(cfg: GateConfig) -> str:
+def _build_probe_for_cfg(cfg: GateConfig, viewport_width: int = 0, viewport_height: int = 0) -> str:
     return build_tier1_dom_probe_js(
         cfg.emoji_ignore_selector,
         min_apca_body_lc=cfg.min_apca_body_lc,
@@ -351,7 +394,10 @@ def _build_probe_for_cfg(cfg: GateConfig) -> str:
         min_modal_bg_alpha=cfg.min_modal_bg_alpha,
         min_modal_backdrop_alpha=cfg.min_modal_backdrop_alpha,
         vertical_clip_tolerance_px=cfg.vertical_clip_tolerance_px,
+        horizontal_clip_tolerance_px=cfg.horizontal_clip_tolerance_px,
         max_overlap_area_px=cfg.max_overlap_area_px,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
     )
 
 
@@ -713,7 +759,7 @@ async def _capture_async(
                 slug = f"{idx_num:02d}-{tab_slug}-{vw}x{vh}"
                 ev = await send(
                     "Runtime.evaluate",
-                    {"expression": probe_js, "returnByValue": True},
+                    {"expression": _build_probe_for_cfg(cfg, viewport_width=vw, viewport_height=vh), "returnByValue": True},
                 )
                 dom_metrics = ev.get("result", {}).get("value", {}) or {}
                 if state_name:

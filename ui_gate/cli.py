@@ -271,7 +271,11 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="Capture URL and run 4-tier UI gate")
     r.add_argument("url", help="Target URL to audit")
     r.add_argument("--mode", choices=["fast", "signoff"], default="fast", help="fast=Tiers 1-3 (+T4 on abstain/fail); signoff=always T4")
-    r.add_argument("--viewports", default="390x844,1280x800", help="Comma-separated WxH viewports")
+    r.add_argument(
+        "--viewports",
+        default="390x844,1280x800",
+        help="Comma-separated WxH viewports or presets (fold-cover,fold-inner,tablet,tablet-landscape,desktop,foldable-tablet)",
+    )
     r.add_argument("--tabs", default="", help="Comma-separated slug:css-selector clicks per viewport")
     r.add_argument(
         "--states-file",

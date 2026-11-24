@@ -20,8 +20,10 @@ Edit `.env` to point at your optional System-One or OpenAI-compatible vision end
 Run the fast inner-loop check (Tiers 1–3, escalating to Tier 4 only when uncertain):
 
 ```bash
-ui-gate run http://localhost:3000 --mode fast --viewports 390x844,1280x800
+ui-gate run http://localhost:3000 --mode fast --viewports foldable-tablet
 ```
+
+Pass explicit `WxH` dimensions or named presets (`fold-cover`, `fold-inner`, `tablet`, `tablet-landscape`, `desktop`, or the `foldable-tablet` bundle: `374x844,768x720,820x1180,1024x768,1280x800`).
 
 Run a full pre-commit sign-off across all four tiers and multiple UI tabs or declarative interactive states (modals, drawers, hotkeys):
 

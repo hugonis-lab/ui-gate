@@ -15,7 +15,7 @@ jobs:
   ui-gate:
     runs-on: ubuntu-latest
     env:
-      UI_GATE_VIEWPORTS: ${{ vars.UI_GATE_VIEWPORTS || '390x844,1280x800' }}
+      UI_GATE_VIEWPORTS: ${{ vars.UI_GATE_VIEWPORTS || '374x844,768x720,820x1180,1024x768,1280x800' }}
       UI_GATE_SYSTEMONE_URL: ${{ vars.UI_GATE_SYSTEMONE_URL || '' }}
       UI_GATE_VLM_URL: ${{ vars.UI_GATE_VLM_URL || '' }}
       UI_GATE_VLM_MODEL: ${{ vars.UI_GATE_VLM_MODEL || '' }}
@@ -65,7 +65,7 @@ if [ -z "${UI_GATE_URL:-}" ]; then
 fi
 
 MODE="${UI_GATE_MODE:-fast}"
-VIEWPORTS="${UI_GATE_VIEWPORTS:-390x844,1280x800}"
+VIEWPORTS="${UI_GATE_VIEWPORTS:-374x844,768x720,820x1180,1024x768,1280x800}"
 
 echo "[ui-gate] Auditing ${UI_GATE_URL} (mode=${MODE}, viewports=${VIEWPORTS})..."
 ui-gate run "${UI_GATE_URL}" --mode "${MODE}" --viewports "${VIEWPORTS}"

@@ -161,7 +161,10 @@ def build_tier1_dom_probe_js(
     min_modal_bg_alpha: float = 0.88,
     min_modal_backdrop_alpha: float = 0.35,
     vertical_clip_tolerance_px: int = 1,
+    horizontal_clip_tolerance_px: int = 2,
     max_overlap_area_px: int = 16,
+    viewport_width: int = 0,
+    viewport_height: int = 0,
 ) -> str:
     """Build full Tier 1 DOM probe JS with geometry, clipping, flex-shrink, modal opacity, APCA, and zero-emoji checks."""
     scanner_body = _EMOJI_SCANNER_FN_JS.replace("__EMOJI_IGNORE_SELECTOR__", json.dumps(emoji_ignore_selector or ""))
@@ -174,7 +177,10 @@ def build_tier1_dom_probe_js(
         "minModalBgAlpha": float(min_modal_bg_alpha),
         "minModalBackdropAlpha": float(min_modal_backdrop_alpha),
         "verticalClipTolerancePx": int(vertical_clip_tolerance_px),
+        "horizontalClipTolerancePx": int(horizontal_clip_tolerance_px),
         "maxOverlapAreaPx": int(max_overlap_area_px),
+        "viewportWidth": int(viewport_width),
+        "viewportHeight": int(viewport_height),
     })
     return (
         _TIER1_DOM_PROBE_TEMPLATE
@@ -186,8 +192,13 @@ def build_tier1_dom_probe_js(
 _TIER1_DOM_PROBE_TEMPLATE = r"""
 (() => {
   const CFG = __TIER1_PROBE_CONFIG__;
-  const vw = window.innerWidth, vh = window.innerHeight;
-  const docOverflowX = Math.max(0, document.documentElement.scrollWidth - vw);
+  const vpMetaContent = (document.querySelector('meta[name="viewport" i]')?.getAttribute('content') || '').toLowerCase();
+  const hasDeviceWidthMeta = vpMetaContent.includes('width=device-width');
+  const rawVw = window.innerWidth;
+  const rawVh = window.innerHeight;
+  const vw = (CFG.viewportWidth > 0 && hasDeviceWidthMeta) ? Math.min(rawVw, CFG.viewportWidth) : rawVw;
+  const vh = (CFG.viewportHeight > 0 && hasDeviceWidthMeta) ? Math.min(rawVh, CFG.viewportHeight) : rawVh;
+  const docOverflowX = Math.max(0, document.documentElement.scrollWidth - vw, rawVw - vw);
 
   const labelOf = (el) => {
     const id = el.id ? '#' + el.id : '';
@@ -431,20 +442,27 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     }
   }
 
+  const hTol = CFG.horizontalClipTolerancePx;
   const clipped = [];
-  for (const el of document.querySelectorAll('h1,h2,h3,button,a,span,div')) {
-    const directText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 3);
+  for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,button,a,span,div,label,li,td,th,[role="button"],[role="tab"]')) {
+    const directText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 1);
     if (!directText) continue;
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
-    if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none' || r.bottom < 0 || r.top > vh) continue;
-    if (isVisuallyHidden(el, s, r)) continue;
-    if (el.scrollWidth > el.clientWidth + 3 && s.overflowX === 'hidden' && s.textOverflow !== 'ellipsis') {
-      clipped.push({ el: labelOf(el), scrollW: el.scrollWidth, clientW: el.clientWidth });
+    if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none' || parseFloat(s.opacity) <= 0.01 || r.bottom < 0 || r.top > vh) continue;
+    if (isVisuallyHidden(el, s, r) || !visibleClipRect(el, r)) continue;
+    if (el.scrollWidth > el.clientWidth + hTol && (s.overflowX === 'hidden' || s.overflowX === 'clip') && s.textOverflow !== 'ellipsis') {
+      clipped.push({
+        el: labelOf(el),
+        scrollW: Math.round(el.scrollWidth),
+        clientW: Math.round(el.clientWidth),
+        deltaW: Math.round(el.scrollWidth - el.clientWidth),
+        overflowX: s.overflowX,
+      });
     }
   }
 
-  // Deterministic vertical text/box clipping & flex-shrink collapse detection
+  // Deterministic vertical/horizontal text/box clipping, flex-shrink collapse, and horizontal overflow offender detection
   const vTol = CFG.verticalClipTolerancePx;
   const SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'PATH', 'G', 'CIRCLE', 'RECT',
@@ -452,73 +470,146 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     'IFRAME', 'BR', 'HR', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP',
     'SOURCE', 'TRACK', 'LINK', 'META',
   ]);
+  const INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'SUMMARY']);
+  const isInteractiveEl = (el) => {
+    if (INTERACTIVE_TAGS.has(el.tagName)) return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return role === 'button' || role === 'tab' || role === 'menuitem';
+  };
+  const hasHorizontalClippingAncestor = (el) => {
+    let cur = el.parentElement;
+    while (cur && cur !== document.documentElement) {
+      const ox = getComputedStyle(cur).overflowX;
+      if (ox === 'hidden' || ox === 'clip' || ox === 'auto' || ox === 'scroll' || ox === 'overlay') {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
   const verticalClipped = [];
   const flexShrinkCollapsed = [];
+  const overflowCandidates = [];
   if (document.body) {
     for (const el of document.body.querySelectorAll('*')) {
       if (SKIP_TAGS.has(el.tagName)) continue;
-      const ch = el.clientHeight;
-      const sh = el.scrollHeight;
-      if (ch <= 0 || sh <= ch + vTol) continue;
       if (el.closest('svg')) continue;
       const r = el.getBoundingClientRect();
-      if (r.width <= 1 || r.height <= 1 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+      if (r.width <= 1 || r.height <= 1) continue;
       const s = getComputedStyle(el);
       if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) <= 0.01) continue;
       if (isVisuallyHidden(el, s, r)) continue;
-      const oy = s.overflowY;
-      if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') continue;
+
+      if (docOverflowX > 0 && (r.right > vw + 1 || r.left < -1) && !hasHorizontalClippingAncestor(el)) {
+        const overflowPx = Math.round(Math.max(r.right - vw, -r.left));
+        if (overflowPx > 1) {
+          overflowCandidates.push({
+            node: el,
+            el: labelOf(el),
+            right: Math.round(r.right),
+            left: Math.round(r.left),
+            overflowPx,
+            width: Math.round(r.width),
+            vw,
+          });
+        }
+      }
+
+      if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
       if (!visibleClipRect(el, r)) continue;
       const visTxt = (el.innerText || '').trim();
       if (!visTxt) continue;
       if (el.getAttribute('aria-hidden') === 'true' && visTxt.length <= 3) continue;
-      if (isIntentionalEllipsisOrClamp(el, s)) continue;
 
-      const isHiddenVertical = oy === 'hidden' || oy === 'clip';
-      if (isHiddenVertical) {
-        verticalClipped.push({
-          el: labelOf(el),
-          scrollH: Math.round(sh),
-          clientH: Math.round(ch),
-          deltaH: Math.round(sh - ch),
-          overflowY: oy,
-        });
-      }
-
+      const ch = el.clientHeight;
+      const sh = el.scrollHeight;
+      const oy = s.overflowY;
       const parent = el.parentElement;
       const ps = parent ? getComputedStyle(parent) : null;
       const inFlex = Boolean(ps && (ps.display === 'flex' || ps.display === 'inline-flex'));
       const flexShrinkVal = parseFloat(s.flexShrink);
-      const shrinkable = inFlex && (flexShrinkVal > 0 || s.minHeight === '0px');
-      if (shrinkable) {
-        let causedByFloatingChild = false;
-        if (!isHiddenVertical) {
-          for (const child of el.children) {
-            const cs = getComputedStyle(child);
-            if (cs.position !== 'absolute' && cs.position !== 'fixed') continue;
-            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-            const cr = child.getBoundingClientRect();
-            if (cr.width > 0 && cr.height > 0 && cr.bottom > r.bottom + vTol) {
-              causedByFloatingChild = true;
-              break;
-            }
-          }
-        }
-        if (!causedByFloatingChild) {
-          flexShrinkCollapsed.push({
+
+      if (ch > 0 && sh > ch + vTol && oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay' && !isIntentionalEllipsisOrClamp(el, s)) {
+        const isHiddenVertical = oy === 'hidden' || oy === 'clip';
+        if (isHiddenVertical) {
+          verticalClipped.push({
             el: labelOf(el),
             scrollH: Math.round(sh),
             clientH: Math.round(ch),
             deltaH: Math.round(sh - ch),
-            flexShrink: Number.isNaN(flexShrinkVal) ? 0 : flexShrinkVal,
-            minHeight: s.minHeight,
-            parentDir: ps.flexDirection,
             overflowY: oy,
+          });
+        }
+
+        const shrinkableY = inFlex && (flexShrinkVal > 0 || s.minHeight === '0px');
+        if (shrinkableY) {
+          let causedByFloatingChild = false;
+          if (!isHiddenVertical) {
+            for (const child of el.children) {
+              const cs = getComputedStyle(child);
+              if (cs.position !== 'absolute' && cs.position !== 'fixed') continue;
+              if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+              const cr = child.getBoundingClientRect();
+              if (cr.width > 0 && cr.height > 0 && cr.bottom > r.bottom + vTol) {
+                causedByFloatingChild = true;
+                break;
+              }
+            }
+          }
+          if (!causedByFloatingChild) {
+            flexShrinkCollapsed.push({
+              el: labelOf(el),
+              axis: 'y',
+              scrollH: Math.round(sh),
+              clientH: Math.round(ch),
+              deltaH: Math.round(sh - ch),
+              flexShrink: Number.isNaN(flexShrinkVal) ? 0 : flexShrinkVal,
+              minHeight: s.minHeight,
+              parentDir: ps.flexDirection,
+              overflowY: oy,
+            });
+          }
+        }
+      }
+
+      // Horizontal flex-shrink collapse on flex-row direct-text / interactive elements (without intentional ellipsis)
+      const cw = el.clientWidth;
+      const sw = el.scrollWidth;
+      const ox = s.overflowX;
+      const isRowFlex = inFlex && (ps.flexDirection === 'row' || ps.flexDirection === 'row-reverse');
+      const shrinkableX = isRowFlex && (flexShrinkVal > 0 || s.minWidth === '0px');
+      if (
+        shrinkableX &&
+        cw > 0 &&
+        sw > cw + hTol &&
+        ox !== 'auto' &&
+        ox !== 'scroll' &&
+        ox !== 'overlay' &&
+        s.textOverflow !== 'ellipsis'
+      ) {
+        const hasDirectText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 1);
+        if (hasDirectText || isInteractiveEl(el)) {
+          flexShrinkCollapsed.push({
+            el: labelOf(el),
+            axis: 'x',
+            scrollW: Math.round(sw),
+            clientW: Math.round(cw),
+            deltaW: Math.round(sw - cw),
+            flexShrink: Number.isNaN(flexShrinkVal) ? 0 : flexShrinkVal,
+            minWidth: s.minWidth,
+            parentDir: ps.flexDirection,
+            overflowX: ox,
           });
         }
       }
     }
   }
+
+  // Prefer leaf/innermost horizontal overflow offenders so container wrappers don't mask the real element
+  const overflowOffenders = overflowCandidates
+    .filter((cand) => !overflowCandidates.some((other) => other.node !== cand.node && cand.node.contains(other.node) && other.overflowPx >= cand.overflowPx - 2))
+    .sort((a, b) => b.overflowPx - a.overflowPx)
+    .map(({ node, ...rest }) => rest);
 
   // Deterministic modal/drawer surface opacity, obscuring backdrop, and modal APCA contrast checks
   const dialogSelector = '[role="dialog"], dialog[open], .modal, .drawer, [aria-modal="true"]';
@@ -719,17 +810,20 @@ __EMOJI_SCANNER_BLOCK__
   return {
     viewport: `${vw}x${vh}`,
     docOverflowX,
+    overflowCount: overflowOffenders.length,
+    overflowSample: overflowOffenders.slice(0, 6),
     interactiveCount: interactives.length,
     sub44Count: sub44.length,
     sub24Count: sub24.length,
     sub44Sample: sub44.slice(0, 6),
+    sub24Sample: sub24.slice(0, 6),
     overlapCount: overlaps.length,
     overlaps: overlaps.slice(0, 6),
     textChecked,
     lowApcaCount: lowApca.length,
     lowApcaSample: lowApca.slice(0, 6),
     clippedCount: clipped.length,
-    clippedSample: clipped.slice(0, 4),
+    clippedSample: clipped.slice(0, 6),
     verticalClippedCount: verticalClipped.length,
     verticalClippedSample: verticalClipped.slice(0, 6),
     flexShrinkCount: flexShrinkCollapsed.length,
@@ -767,13 +861,25 @@ class Tier1DomPlugin:
             findings.append(f"Interactive state action failed: {m['stateActionError']}")
         if m.get("docOverflowX", 0) > 0:
             hard_fail = True
-            findings.append(f"Horizontal document overflow: +{m['docOverflowX']}px")
+            ovf_preview = [
+                f"{item.get('el', '?')}(+{item.get('overflowPx', '?')}px,right={item.get('right', '?')}>{item.get('vw', '?')}px)"
+                for item in (m.get("overflowSample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            ovf_detail = f": {', '.join(ovf_preview)}" if ovf_preview else ""
+            findings.append(f"Horizontal document overflow: +{m['docOverflowX']}px{ovf_detail}")
         if m.get("overlapCount", 0) > 0:
             hard_fail = True
             findings.append(f"{m['overlapCount']} interactive overlap(s): {m.get('overlaps', [])[:2]}")
         if m.get("clippedCount", 0) > 0:
             hard_fail = True
-            findings.append(f"{m['clippedCount']} silent clipped text node(s)")
+            clip_preview = [
+                f"{item.get('el', '?')}({item.get('scrollW', '?')}>{item.get('clientW', '?')}px)"
+                for item in (m.get("clippedSample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            clip_detail = f": {', '.join(clip_preview)}" if clip_preview else ""
+            findings.append(f"{m['clippedCount']} silent clipped text node(s){clip_detail}")
         if m.get("verticalClippedCount", 0) > 0:
             hard_fail = True
             preview = [
@@ -785,11 +891,18 @@ class Tier1DomPlugin:
             findings.append(f"{m['verticalClippedCount']} vertically clipped element(s){detail}")
         if m.get("flexShrinkCount", 0) > 0:
             hard_fail = True
-            preview = [
-                f"{item.get('el', '?')}({item.get('scrollH', '?')}>{item.get('clientH', '?')}px,shrink={item.get('flexShrink', '?')})"
-                for item in (m.get("flexShrinkSample") or [])[:3]
-                if isinstance(item, dict)
-            ]
+            preview = []
+            for item in (m.get("flexShrinkSample") or [])[:3]:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("axis") == "x" or ("scrollW" in item and "scrollH" not in item):
+                    preview.append(
+                        f"{item.get('el', '?')}({item.get('scrollW', '?')}>{item.get('clientW', '?')}px,axis=x,shrink={item.get('flexShrink', '?')})"
+                    )
+                else:
+                    preview.append(
+                        f"{item.get('el', '?')}({item.get('scrollH', '?')}>{item.get('clientH', '?')}px,shrink={item.get('flexShrink', '?')})"
+                    )
             detail = f": {', '.join(preview)}" if preview else ""
             findings.append(f"{m['flexShrinkCount']} flex-shrink collapsed element(s){detail}")
         if m.get("modalIssueCount", 0) > 0:
@@ -833,7 +946,13 @@ class Tier1DomPlugin:
             )
         if m.get("sub24Count", 0) > 0:
             warn = True
-            findings.append(f"{m['sub24Count']} interactive target(s) below 24px WCAG 2.2 AA floor")
+            s24_preview = [
+                f"{item.get('el', '?')}({item.get('w', '?')}x{item.get('h', '?')}px)"
+                for item in (m.get("sub24Sample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            s24_detail = f": {', '.join(s24_preview)}" if s24_preview else ""
+            findings.append(f"{m['sub24Count']} interactive target(s) below 24px WCAG 2.2 AA floor{s24_detail}")
         if m.get("lowApcaCount", 0) > 5:
             warn = True
             findings.append(f"{m['lowApcaCount']} text node(s) below APCA Lc threshold")

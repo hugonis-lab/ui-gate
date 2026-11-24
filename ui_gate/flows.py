@@ -40,6 +40,12 @@ VISUAL_ACTIONS: frozenset[str] = frozenset({"goto", "click", "type", "set_offlin
 
 VIEWPORT_PRESETS: dict[str, tuple[int, int, bool]] = {
     "mobile": (374, 812, True),
+    "fold-cover": (374, 844, True),
+    "foldable": (374, 844, True),
+    "fold-inner": (768, 720, True),
+    "tablet": (820, 1180, True),
+    "tablet-portrait": (820, 1180, True),
+    "tablet-landscape": (1024, 768, False),
     "desktop": (1280, 800, False),
 }
 
