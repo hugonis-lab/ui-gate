@@ -168,10 +168,40 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     return `${el.tagName.toLowerCase()}${id}${cls}${txt ? `("${txt}")` : ''}`;
   };
 
+  const isClippedOverflow = (v) => v === 'hidden' || v === 'auto' || v === 'scroll' || v === 'clip';
+  const visibleClipRect = (el, r) => {
+    let left = Math.max(0, r.left), top = Math.max(0, r.top);
+    let right = Math.min(vw, r.right), bottom = Math.min(vh, r.bottom);
+    let cur = el.parentElement;
+    while (cur && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if (isClippedOverflow(cs.overflowX) || isClippedOverflow(cs.overflowY)) {
+        const cr = cur.getBoundingClientRect();
+        if (isClippedOverflow(cs.overflowX)) {
+          left = Math.max(left, cr.left);
+          right = Math.min(right, cr.right);
+        }
+        if (isClippedOverflow(cs.overflowY)) {
+          top = Math.max(top, cr.top);
+          bottom = Math.min(bottom, cr.bottom);
+        }
+        if (right <= left || bottom <= top) return null;
+      }
+      cur = cur.parentElement;
+    }
+    return (right > left && bottom > top) ? { left, top, right, bottom, width: right - left, height: bottom - top } : null;
+  };
+
   const interactives = Array.from(document.querySelectorAll('button, a, input, select, textarea, [role="button"], [role="tab"]'))
-    .map(el => ({ el, r: el.getBoundingClientRect(), s: getComputedStyle(el) }))
-    .filter(({ r, s }) => r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'
-      && parseFloat(s.opacity) > 0.05 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw);
+    .map(el => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      const vr = (r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0.05)
+        ? visibleClipRect(el, r)
+        : null;
+      return { el, r, vr, s };
+    })
+    .filter(({ vr }) => vr && vr.width > 1 && vr.height > 1);
 
   const sub44 = [], sub24 = [];
   for (const { el, r } of interactives) {
@@ -185,8 +215,8 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     for (let j = i + 1; j < interactives.length; j++) {
       const a = interactives[i], b = interactives[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-      const ix = Math.max(0, Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left));
-      const iy = Math.max(0, Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top));
+      const ix = Math.max(0, Math.min(a.vr.right, b.vr.right) - Math.max(a.vr.left, b.vr.left));
+      const iy = Math.max(0, Math.min(a.vr.bottom, b.vr.bottom) - Math.max(a.vr.top, b.vr.top));
       if (ix * iy > 16) {
         overlaps.push({ a: labelOf(a.el), b: labelOf(b.el), area: Math.round(ix * iy) });
       }

@@ -336,6 +336,14 @@ class TestUiGate(unittest.TestCase):
             self.assertTrue(hook.is_file())
             self.assertTrue(bool(hook.stat().st_mode & 0o111))
 
+    def test_tier1_dom_probe_clips_scroll_container_overlaps(self):
+        from ui_gate.tiers.tier1_dom import build_tier1_dom_probe_js
+
+        js = build_tier1_dom_probe_js()
+        self.assertIn("visibleClipRect", js)
+        self.assertIn("isClippedOverflow", js)
+        self.assertIn("a.vr.right", js)
+
 
 if __name__ == "__main__":
     unittest.main()
