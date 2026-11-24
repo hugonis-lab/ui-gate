@@ -32,7 +32,7 @@ ui-gate run http://localhost:3000 --mode signoff \
   --tabs "home:button[data-tab=home],settings:button[data-tab=settings]"
 
 ui-gate run http://localhost:3000 --tiers tier1_dom \
-  --states-file ./tests/ui-gate-states.json
+  --states-file ./tests/ui-gate-states.json --require-five-states --merge-gate
 
 ui-gate run http://localhost:3000 --tiers tier1_dom \
   --runtime-checks all --poll-ticks 2 --poll-tick-ms 350
@@ -55,7 +55,7 @@ ui-gate init-ci --target forgejo --dir ./my-pwa
 
 | Tier | Method | What It Catches |
 | :--- | :--- | :--- |
-| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, vertical text/box clipping, flex-shrink collapse, modal/drawer opacity & backdrop bleed-through, modal APCA contrast, overlapping boxes, interactive state sweeps (`--states-file`), deterministic runtime invariants (`UI-T1-SCROLL-STABILITY`, `UI-T1-DOM-CHURN`, `UI-T1-EVENT-IDEMPOTENCY`), console/JS errors, rendered UI emojis, small touch targets, and APCA contrast failures |
+| **Tier 1** | Chromium CDP DOM checks | Horizontal overflow, vertical text/box clipping, flex-shrink collapse, modal/drawer opacity & backdrop bleed-through, modal APCA contrast, overlapping boxes, CDP latency & CLS budgets (`UI-T1-LATENCY`, `UI-T1-CLS`), generic-AI-slop detection (`UI-T1-SLOP`), interactive & 5-state resilience sweeps (`--states-file`, `--require-five-states`, `UI-T1-FIVE-STATE`), runtime invariants (`UI-T1-SCROLL-STABILITY`, `UI-T1-DOM-CHURN`, `UI-T1-EVENT-IDEMPOTENCY`), console/JS errors, rendered UI emojis, small touch targets, and APCA contrast failures |
 | **Tier 2** | Deterministic pixel math | Edge-density clutter, luminance entropy, and top-5% visual saliency focus |
 | **Tier 3** | System-One decision model | Calibrated `PASS` / `ABSTAIN` / `FAIL` scoring via `/v1/systemone` (e.g., `OneJev1.6-4B`) |
 | **Tier 4** | Vision LLM sign-off | Deep critique on abstentions, final sign-off, and position-swapped Before vs. After comparisons |
@@ -74,6 +74,11 @@ All runtime settings live in environment variables (see [`.env.example`](.env.ex
 | `UI_GATE_AUTH_HEADER` / `UI_GATE_AUTH_TOKEN` | Optional auth credentials for local or staging apps |
 | `UI_GATE_ALLOW_EMOJIS` | Set to `1` only to opt out of the default zero-emoji Tier 1 DOM gate |
 | `UI_GATE_EMOJI_IGNORE_SELECTOR` | Optional CSS selector excluding user-authored content containers from DOM emoji checks |
+| `UI_GATE_MAX_CLS` / `UI_GATE_MAX_CLS_DELTA` | Cumulative Layout Shift total (default `0.10`) and per-state delta (default `0.05`) budgets (`UI-T1-CLS`) |
+| `UI_GATE_MAX_LOAD_MS` / `UI_GATE_MAX_FCP_MS` / `UI_GATE_MAX_ACTION_MS` | Navigation load (`5000`), FCP (`1800`), and state-action (`1000`) latency budgets in ms (`UI-T1-LATENCY`) |
+| `UI_GATE_SLOP_CHECK` / `UI_GATE_SLOP_IGNORE_SELECTOR` | Enable/disable deterministic generic-AI-slop checks (`UI-T1-SLOP`, default `1`) and optional exclusion selector |
+| `UI_GATE_REQUIRE_FIVE_STATES` / `UI_GATE_REQUIRED_STATES` | Require the 5 canonical UI states (`empty,loading,streaming,error,dense`) or a custom list to pass per viewport (`UI-T1-FIVE-STATE`) |
+| `UI_GATE_STRICT` | Set to `1` (or pass `--merge-gate`) to fail closed on `ABSTAIN` verdicts as well as `FAIL` |
 | `UI_GATE_RUNTIME_CHECKS` | Enable Tier-1 runtime invariants (`all`, `none`, or comma-separated `scroll-stability,dom-churn,event-idempotency`) |
 | `UI_GATE_SCROLL_TOLERANCE_PX` | Maximum allowed `|scrollTop delta|` across poll ticks for `UI-T1-SCROLL-STABILITY` (default `2`) |
 | `UI_GATE_POLL_TICKS` / `UI_GATE_POLL_TICK_MS` | Poll tick count (default `2`) and per-tick wait duration in ms (default `350`) |

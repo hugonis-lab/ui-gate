@@ -22,6 +22,12 @@ from .capture import _apply_auth_query, _free_port
 from .config import GateConfig
 from .core import aggregate_verdict
 from .tiers.tier1_dom import build_emoji_probe_js
+from .tiers.tier1_guardrails import (
+    build_slop_probe_js,
+    evaluate_flow_state_coverage,
+    normalize_ui_state,
+    parse_required_states,
+)
 from .tiers.tier3_systemone import classify_verdict
 
 VALID_ACTIONS: tuple[str, ...] = (
@@ -270,6 +276,7 @@ class FlowStep:
     budget_ms: float | None = None
     max_cls_delta: float | None = None
     state_name: str = ""
+    ui_state: str = ""
     capture: bool | None = None
     visible: bool = True
 
@@ -345,6 +352,7 @@ class FlowStep:
             budget_ms=budget_ms,
             max_cls_delta=float(max_cls_raw) if max_cls_raw is not None else None,
             state_name=str(data.get("state_name", "")),
+            ui_state=str(data.get("ui_state") or data.get("state_kind") or ""),
             capture=data["capture"] if "capture" in data and data["capture"] is not None else None,
             visible=bool(data.get("visible", True)),
         )
@@ -363,12 +371,23 @@ class FlowSpec:
     max_console_errors: int = 0
     max_failed_requests: int = 0
     max_emojis: int = 0
+    max_overflow_px: int = 0
+    max_slop_flags: int = 0
+    check_overflow: bool = True
+    check_slop: bool = True
+    require_five_states: bool = False
+    required_states: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.name.strip():
             raise ValueError("FlowSpec requires a non-empty 'name'")
         if not self.steps:
             raise ValueError("FlowSpec requires at least one step")
+        if self.require_five_states or self.required_states:
+            self.required_states = parse_required_states(
+                self.required_states,
+                require_five_states=self.require_five_states,
+            )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "FlowSpec":
@@ -377,6 +396,8 @@ class FlowSpec:
         raw_steps = data.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps:
             raise ValueError("Flow spec must contain a non-empty 'steps' list")
+        req_five = bool(data.get("require_five_states", False))
+        req_states = parse_required_states(data.get("required_states"), require_five_states=req_five)
         return cls(
             name=str(data.get("name", "unnamed-flow")),
             description=str(data.get("description", "")),
@@ -386,6 +407,12 @@ class FlowSpec:
             max_console_errors=int(data.get("max_console_errors", 0)),
             max_failed_requests=int(data.get("max_failed_requests", 0)),
             max_emojis=int(data.get("max_emojis", 0)),
+            max_overflow_px=int(data.get("max_overflow_px", 0)),
+            max_slop_flags=int(data.get("max_slop_flags", 0)),
+            check_overflow=bool(data.get("check_overflow", True)),
+            check_slop=bool(data.get("check_slop", True)),
+            require_five_states=req_five,
+            required_states=req_states,
             steps=[FlowStep.from_dict(s) for s in raw_steps],
         )
 
@@ -418,6 +445,10 @@ class FlowStepResult:
     console_errors: list[dict[str, Any]] = field(default_factory=list)
     emoji_count: int = 0
     emoji_samples: list[dict[str, Any]] = field(default_factory=list)
+    overflow_x_px: int = 0
+    slop_flag_count: int = 0
+    slop_flags: list[dict[str, Any]] = field(default_factory=list)
+    ui_state: str = ""
     offline: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -426,6 +457,7 @@ class FlowStepResult:
             "action": self.action,
             "label": self.label,
             "state_name": self.state_name,
+            "ui_state": self.ui_state,
             "t_ms": round(self.t_ms, 1),
             "delta_ms": round(self.delta_ms, 1),
             "budget_ms": self.budget_ms,
@@ -440,6 +472,9 @@ class FlowStepResult:
             "console_errors": self.console_errors,
             "emoji_count": self.emoji_count,
             "emoji_samples": self.emoji_samples,
+            "overflow_x_px": self.overflow_x_px,
+            "slop_flag_count": self.slop_flag_count,
+            "slop_flags": self.slop_flags,
             "offline": self.offline,
         }
 
@@ -489,11 +524,15 @@ class FlowReport:
     failed_requests: list[dict[str, Any]] = field(default_factory=list)
     emoji_count: int = 0
     emoji_samples: list[dict[str, Any]] = field(default_factory=list)
+    overflow_x_px: int = 0
+    slop_flag_count: int = 0
+    slop_flags: list[dict[str, Any]] = field(default_factory=list)
+    state_coverage: dict[str, Any] | None = None
     findings: list[str] = field(default_factory=list)
     systemone: SystemOneFlowResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "name": self.name,
             "description": self.description,
             "target_url": redact_url(self.target_url),
@@ -509,12 +548,18 @@ class FlowReport:
             "failed_request_count": len(self.failed_requests),
             "emoji_count": self.emoji_count,
             "emoji_samples": self.emoji_samples,
+            "overflow_x_px": self.overflow_x_px,
+            "slop_flag_count": self.slop_flag_count,
+            "slop_flags": self.slop_flags,
             "console_errors": self.console_errors,
             "failed_requests": self.failed_requests,
             "findings": self.findings,
             "systemone": self.systemone.to_dict() if self.systemone else None,
             "steps": [s.to_dict() for s in self.steps],
         }
+        if self.state_coverage and self.state_coverage.get("required"):
+            out["state_coverage"] = self.state_coverage
+        return out
 
 
 def evaluate_step_budget(
@@ -556,8 +601,13 @@ def evaluate_flow_budgets(
     max_failed_requests: int,
     max_emojis: int = 0,
     allow_emojis: bool = False,
+    max_overflow_px: int = 0,
+    check_overflow: bool = True,
+    max_slop_flags: int = 0,
+    check_slop: bool = True,
+    required_states: tuple[str, ...] = (),
 ) -> tuple[str, list[str]]:
-    """Evaluate deterministic flow-level budgets across all steps, CLS, console, network, and UI emojis."""
+    """Evaluate deterministic flow-level budgets across steps, CLS, console, network, emojis, overflow, slop, and 5-state coverage."""
     findings: list[str] = []
     for s in steps:
         if s.status != "PASS":
@@ -581,6 +631,26 @@ def evaluate_flow_budgets(
             findings.append(
                 f"{peak_emojis} emoji(s) rendered in user-facing UI exceeded limit {max_emojis}{detail}"
             )
+    if check_overflow:
+        peak_ovf = max((s.overflow_x_px for s in steps), default=0)
+        if peak_ovf > max_overflow_px:
+            findings.append(f"Horizontal overflow +{peak_ovf}px exceeded budget {max_overflow_px}px")
+    if check_slop:
+        peak_slop = max((s.slop_flag_count for s in steps), default=0)
+        if peak_slop > max_slop_flags:
+            offending = [s for s in steps if s.slop_flag_count > max_slop_flags]
+            sample_parts = [
+                f"{item.get('kind', 'slop')}@{item.get('el', '?')}"
+                for item in (offending[0].slop_flags[:3] if offending else [])
+                if isinstance(item, dict)
+            ]
+            detail = f" ({', '.join(sample_parts)})" if sample_parts else ""
+            findings.append(
+                f"[UI-T1-SLOP] {peak_slop} generic-AI-slop pattern(s) flagged exceeded limit {max_slop_flags}{detail}"
+            )
+    if required_states:
+        cov = evaluate_flow_state_coverage(steps, required_states)
+        findings.extend(list(cov.get("findings") or []))
     return ("FAIL" if findings else "PASS"), findings
 
 
@@ -1224,6 +1294,16 @@ async def _run_flow_async(
                 screenshot_path: str | None = None
                 step_emoji_count = 0
                 step_emoji_samples: list[dict[str, Any]] = []
+                step_overflow_x_px = 0
+                step_slop_count = 0
+                step_slop_flags: list[dict[str, Any]] = []
+                resolved_ui_state = (
+                    normalize_ui_state(step.ui_state)
+                    or step.ui_state.strip().lower()
+                    or normalize_ui_state(state_name)
+                    or normalize_ui_state(step.label)
+                    or ""
+                )
                 if step.should_capture:
                     try:
                         emoji_res = await eval_js(build_emoji_probe_js(cfg.emoji_ignore_selector))
@@ -1240,6 +1320,54 @@ async def _run_flow_async(
                                 notes.append(f"{step_emoji_count} UI emoji(s) detected ({preview})")
                     except Exception:
                         pass
+                    if spec.check_overflow:
+                        try:
+                            ovf_val = await eval_js(
+                                f"""(() => {{
+                                    const vpMeta = (document.querySelector('meta[name="viewport" i]')?.getAttribute('content') || '').toLowerCase();
+                                    const rawVw = window.innerWidth;
+                                    const vw = vpMeta.includes('width=device-width') ? Math.min(rawVw, {int(vw)}) : rawVw;
+                                    return Math.max(0, document.documentElement.scrollWidth - vw, rawVw - vw);
+                                }})()"""
+                            )
+                            step_overflow_x_px = int(ovf_val or 0)
+                            if step_overflow_x_px > spec.max_overflow_px:
+                                status = "FAIL"
+                                budget_ok = False
+                                notes.append(
+                                    f"horizontal overflow +{step_overflow_x_px}px exceeded budget {spec.max_overflow_px}px"
+                                )
+                        except Exception:
+                            pass
+                    if spec.check_slop and cfg.slop_check:
+                        try:
+                            ignore_parts = [p for p in (cfg.slop_ignore_selector, cfg.emoji_ignore_selector) if p]
+                            slop_res = await eval_js(
+                                build_slop_probe_js(
+                                    ", ".join(ignore_parts),
+                                    max_gradient_text=cfg.max_gradient_text,
+                                    max_neon_glows=cfg.max_neon_glows,
+                                    max_glass_surfaces=cfg.max_glass_surfaces,
+                                    max_nested_boxes=cfg.max_nested_boxes,
+                                    max_badge_cluster=cfg.max_badge_cluster,
+                                    max_font_families=cfg.max_font_families,
+                                    max_non_composited_animations=cfg.max_non_composited_animations,
+                                )
+                            )
+                            if isinstance(slop_res, dict):
+                                step_slop_count = int(slop_res.get("slopFlagCount") or 0)
+                                step_slop_flags = list(slop_res.get("slopFlags") or [])
+                                if step_slop_count > spec.max_slop_flags:
+                                    status = "FAIL"
+                                    budget_ok = False
+                                    preview = ", ".join(
+                                        f"{item.get('kind', 'slop')}@{item.get('el', '?')}"
+                                        for item in step_slop_flags[:3]
+                                        if isinstance(item, dict)
+                                    )
+                                    notes.append(f"[UI-T1-SLOP] {step_slop_count} slop pattern(s) ({preview})")
+                        except Exception:
+                            pass
                     try:
                         shot = await send("Page.captureScreenshot", {"format": "png"})
                         fname = f"step_{idx:02d}_{_slugify(state_name or step.label)}.png"
@@ -1270,6 +1398,10 @@ async def _run_flow_async(
                         console_errors=list(step_console_errors),
                         emoji_count=step_emoji_count,
                         emoji_samples=step_emoji_samples,
+                        overflow_x_px=step_overflow_x_px,
+                        slop_flag_count=step_slop_count,
+                        slop_flags=step_slop_flags,
+                        ui_state=resolved_ui_state,
                         offline=is_offline,
                     )
                 )
@@ -1277,6 +1409,11 @@ async def _run_flow_async(
 
             total_duration_ms = (time.perf_counter() - flow_t0) * 1000.0
             cls_total = await read_cls()
+            req_states = spec.required_states or parse_required_states(
+                cfg.required_states,
+                require_five_states=cfg.require_five_states,
+            )
+            flow_cov = evaluate_flow_state_coverage(step_results, req_states) if req_states else None
             det_verdict, findings = evaluate_flow_budgets(
                 steps=step_results,
                 cls_total=cls_total,
@@ -1287,14 +1424,25 @@ async def _run_flow_async(
                 max_failed_requests=spec.max_failed_requests,
                 max_emojis=spec.max_emojis,
                 allow_emojis=cfg.allow_emojis,
+                max_overflow_px=spec.max_overflow_px,
+                check_overflow=spec.check_overflow,
+                max_slop_flags=spec.max_slop_flags,
+                check_slop=spec.check_slop and cfg.slop_check,
+                required_states=req_states,
             )
 
             peak_emoji_count = max((s.emoji_count for s in step_results), default=0)
+            peak_overflow_x = max((s.overflow_x_px for s in step_results), default=0)
+            peak_slop_count = max((s.slop_flag_count for s in step_results), default=0)
             all_emoji_samples: list[dict[str, Any]] = []
+            all_slop_flags: list[dict[str, Any]] = []
             for s in step_results:
                 for item in s.emoji_samples:
                     if len(all_emoji_samples) < 8:
                         all_emoji_samples.append({"step": s.index, **item})
+                for item in s.slop_flags:
+                    if len(all_slop_flags) < 12:
+                        all_slop_flags.append({"step": s.index, **item})
 
             return FlowReport(
                 name=spec.name,
@@ -1312,6 +1460,10 @@ async def _run_flow_async(
                 failed_requests=all_failed_requests,
                 emoji_count=peak_emoji_count,
                 emoji_samples=all_emoji_samples,
+                overflow_x_px=peak_overflow_x,
+                slop_flag_count=peak_slop_count,
+                slop_flags=all_slop_flags,
+                state_coverage=flow_cov,
                 findings=findings,
             )
     finally:

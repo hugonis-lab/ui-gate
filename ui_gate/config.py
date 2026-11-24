@@ -50,6 +50,34 @@ class GateConfig:
     emoji_ignore_selector: str = os.environ.get("UI_GATE_EMOJI_IGNORE_SELECTOR", "").strip()
     max_console_errors: int = int(os.environ.get("UI_GATE_MAX_CONSOLE_ERRORS", "0"))
 
+    # Tier 1 deterministic CDP latency, CLS, 5-state coverage & generic-AI-slop guardrails
+    max_cls: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_MAX_CLS", "0.10")))
+    max_cls_delta: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_MAX_CLS_DELTA", "0.05")))
+    max_load_ms: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_MAX_LOAD_MS", "5000")))
+    max_fcp_ms: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_MAX_FCP_MS", "1800")))
+    max_action_ms: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_MAX_ACTION_MS", "1000")))
+    slop_check: bool = field(
+        default_factory=lambda: os.environ.get("UI_GATE_SLOP_CHECK", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+    max_slop_flags: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_SLOP_FLAGS", "0")))
+    slop_ignore_selector: str = field(default_factory=lambda: os.environ.get("UI_GATE_SLOP_IGNORE_SELECTOR", "").strip())
+    max_gradient_text: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_GRADIENT_TEXT", "0")))
+    max_neon_glows: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_NEON_GLOWS", "0")))
+    max_glass_surfaces: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_GLASS_SURFACES", "3")))
+    max_nested_boxes: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_NESTED_BOXES", "4")))
+    max_badge_cluster: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_BADGE_CLUSTER", "6")))
+    max_font_families: int = field(default_factory=lambda: int(os.environ.get("UI_GATE_MAX_FONT_FAMILIES", "3")))
+    max_non_composited_animations: int = field(
+        default_factory=lambda: int(os.environ.get("UI_GATE_MAX_NON_COMPOSITED_ANIMATIONS", "0"))
+    )
+    require_five_states: bool = field(
+        default_factory=lambda: os.environ.get("UI_GATE_REQUIRE_FIVE_STATES", "0").strip().lower() in ("1", "true", "yes")
+    )
+    required_states: str = field(default_factory=lambda: os.environ.get("UI_GATE_REQUIRED_STATES", "").strip())
+    strict_merge_gate: bool = field(
+        default_factory=lambda: os.environ.get("UI_GATE_STRICT", "0").strip().lower() in ("1", "true", "yes")
+    )
+
     # Tier 1 deterministic runtime invariants (scroll stability, DOM churn, event idempotency)
     runtime_checks: str = field(default_factory=lambda: os.environ.get("UI_GATE_RUNTIME_CHECKS", "").strip())
     scroll_tolerance_px: float = field(default_factory=lambda: float(os.environ.get("UI_GATE_SCROLL_TOLERANCE_PX", "2")))

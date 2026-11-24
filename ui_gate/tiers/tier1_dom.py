@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..core import GateContext, ScreenSample, TierResult
+from .tier1_guardrails import RULE_SLOP, evaluate_perf_budgets, evaluate_slop_metrics
 from .tier1_runtime import evaluate_runtime_invariants
 
 
@@ -956,6 +957,33 @@ class Tier1DomPlugin:
         if m.get("lowApcaCount", 0) > 5:
             warn = True
             findings.append(f"{m['lowApcaCount']} text node(s) below APCA Lc threshold")
+
+        perf_fail, perf_findings, perf_rules = evaluate_perf_budgets(
+            m,
+            max_cls=ctx.config.max_cls,
+            max_cls_delta=ctx.config.max_cls_delta,
+            max_load_ms=ctx.config.max_load_ms,
+            max_fcp_ms=ctx.config.max_fcp_ms,
+            max_action_ms=ctx.config.max_action_ms,
+        )
+        if perf_fail:
+            hard_fail = True
+        if perf_findings:
+            findings.extend(perf_findings)
+
+        slop_fail, slop_findings, slop_verdict = evaluate_slop_metrics(
+            m,
+            enabled=ctx.config.slop_check,
+            max_slop_flags=ctx.config.max_slop_flags,
+        )
+        if slop_fail:
+            hard_fail = True
+        if slop_findings:
+            findings.extend(slop_findings)
+
+        guardrail_rules = {**perf_rules, RULE_SLOP: slop_verdict}
+        if any(v != "SKIP" for v in guardrail_rules.values()):
+            m = {**m, "guardrailRules": guardrail_rules}
 
         rt_fail, rt_findings, rt_rules = evaluate_runtime_invariants(
             m,

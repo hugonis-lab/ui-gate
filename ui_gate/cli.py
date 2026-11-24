@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import subprocess
@@ -21,6 +22,7 @@ from .tiers import (
     Tier2PixelsPlugin,
     Tier3SystemOnePlugin,
     Tier4VlmPlugin,
+    parse_required_states,
     parse_runtime_rules,
 )
 from .tiers.tier4_vlm import judge_pairwise
@@ -87,8 +89,33 @@ def _resolve_cli_runtime_checks(args: argparse.Namespace, cfg: GateConfig) -> tu
     return RuntimeChecksConfig.from_dict(overrides, base=base), False
 
 
+def _apply_guardrail_overrides(args: argparse.Namespace, cfg: GateConfig) -> GateConfig:
+    updates: dict[str, object] = {}
+    if getattr(args, "max_cls", None) is not None:
+        updates["max_cls"] = float(args.max_cls)
+    if getattr(args, "max_cls_delta", None) is not None:
+        updates["max_cls_delta"] = float(args.max_cls_delta)
+    if getattr(args, "max_load_ms", None) is not None:
+        updates["max_load_ms"] = float(args.max_load_ms)
+    if getattr(args, "max_fcp_ms", None) is not None:
+        updates["max_fcp_ms"] = float(args.max_fcp_ms)
+    if getattr(args, "max_action_ms", None) is not None:
+        updates["max_action_ms"] = float(args.max_action_ms)
+    if getattr(args, "no_slop_check", False):
+        updates["slop_check"] = False
+    if getattr(args, "slop_ignore_selector", ""):
+        updates["slop_ignore_selector"] = str(args.slop_ignore_selector).strip()
+    if getattr(args, "require_five_states", False):
+        updates["require_five_states"] = True
+    if getattr(args, "required_states", ""):
+        updates["required_states"] = str(args.required_states).strip()
+    if getattr(args, "strict", False):
+        updates["strict_merge_gate"] = True
+    return dataclasses.replace(cfg, **updates) if updates else cfg
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    cfg = GateConfig()
+    cfg = _apply_guardrail_overrides(args, GateConfig())
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="ui-gate-"))
     viewports = parse_viewports(args.viewports)
     clicks = _parse_clicks(args.tabs)
@@ -96,6 +123,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     override_css = Path(args.override_css) if args.override_css else None
     display_url = redact_url(args.url)
     rt_cfg, disable_rt = _resolve_cli_runtime_checks(args, cfg)
+
+    req_states = parse_required_states(
+        [
+            *(state_sweep.required_states if state_sweep else ()),
+            *parse_required_states(cfg.required_states, require_five_states=cfg.require_five_states),
+        ],
+        require_five_states=bool(cfg.require_five_states or (state_sweep and state_sweep.require_five_states)),
+    )
 
     samples = capture_screens(
         url=args.url,
@@ -115,6 +150,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         config=cfg,
         mode=args.mode,
         media_root=Path(args.media_root) if args.media_root else None,
+        required_states=req_states,
+        strict=cfg.strict_merge_gate,
     )
     tiers = [t.strip() for t in args.tiers.split(",") if t.strip()] if args.tiers else None
     report = run_pipeline(samples, reg, ctx, target_url=display_url, tiers=tiers)
@@ -126,10 +163,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
     else:
-        rt_summary = data.get("runtime_invariants") or {}
+        badge_map = {**(data.get("guardrail_rules") or {}), **(data.get("runtime_invariants") or {})}
         rt_txt = ""
-        if rt_summary:
-            rt_txt = " [" + " ".join(f"{k}={v}" for k, v in rt_summary.items()) + "]"
+        if badge_map:
+            rt_txt = " [" + " ".join(f"{k}={v}" for k, v in badge_map.items()) + "]"
         print(f"\nui-gate [{report.mode}] {display_url} -> {report.overall_verdict} ({report.elapsed_ms:.0f} ms){rt_txt}")
         for s in report.samples:
             parts = []
@@ -139,6 +176,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             for name, r in s.tier_results.items():
                 for f in r.findings:
                     print(f"      [{name}] {f}")
+        for f in report.findings:
+            print(f"  [gate] {f}")
 
     return 0 if report.overall_verdict in ("PASS", "SKIP") else (2 if report.overall_verdict == "ABSTAIN" else 1)
 
@@ -217,8 +256,15 @@ def cmd_init_ci(args: argparse.Namespace) -> int:
 
 
 def cmd_flow(args: argparse.Namespace) -> int:
-    cfg = GateConfig()
+    cfg = _apply_guardrail_overrides(args, GateConfig())
     spec = FlowSpec.from_file(args.spec)
+    if getattr(args, "require_five_states", False) or getattr(args, "required_states", ""):
+        spec.required_states = parse_required_states(
+            [*spec.required_states, *parse_required_states(getattr(args, "required_states", ""))],
+            require_five_states=bool(spec.require_five_states or getattr(args, "require_five_states", False)),
+        )
+    if getattr(args, "no_slop_check", False):
+        spec.check_slop = False
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="ui-gate-flow-"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -230,6 +276,9 @@ def cmd_flow(args: argparse.Namespace) -> int:
         viewport_override=args.viewport or None,
         use_systemone=not args.no_systemone,
     )
+    if cfg.strict_merge_gate and report.overall_verdict == "ABSTAIN":
+        report.overall_verdict = "FAIL"
+        report.findings.append("Strict merge gate rejected ABSTAIN verdict")
     data = report.to_dict()
     (out_dir / "flow_report.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     (out_dir / "flow_report.md").write_text(render_flow_markdown_report(report), encoding="utf-8")
@@ -305,6 +354,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--paste-selector", default="", help="Optional target CSS selector for UI-T1-EVENT-IDEMPOTENCY synthetic paste")
     r.add_argument("--attachment-selector", default="", help="Optional attachment item CSS selector for paste idempotency count")
     r.add_argument("--click-selector", default="", help="Optional target CSS selector for UI-T1-EVENT-IDEMPOTENCY synthetic click")
+    r.add_argument("--max-cls", type=float, default=None, help="Maximum total Cumulative Layout Shift budget (default: 0.10, <0 disables)")
+    r.add_argument("--max-cls-delta", type=float, default=None, help="Maximum per-state CLS delta budget (default: 0.05, <0 disables)")
+    r.add_argument("--max-load-ms", type=float, default=None, help="Maximum page load latency budget in ms (default: 5000, 0 disables)")
+    r.add_argument("--max-fcp-ms", type=float, default=None, help="Maximum First Contentful Paint budget in ms (default: 1800, 0 disables)")
+    r.add_argument("--max-action-ms", type=float, default=None, help="Maximum state-transition action latency budget in ms (default: 1000, 0 disables)")
+    r.add_argument("--no-slop-check", action="store_true", help="Disable deterministic generic-AI-slop DOM/CSS/copy check (UI-T1-SLOP)")
+    r.add_argument("--slop-ignore-selector", default="", help="Optional CSS selector excluded from UI-T1-SLOP checks")
+    r.add_argument("--require-five-states", action="store_true", help="Require all 5 canonical UI states (empty, loading, streaming, error, dense) to be captured and pass")
+    r.add_argument("--required-states", default="", help="Comma-separated required state names/kinds that must be captured and pass per viewport")
+    r.add_argument("--strict", "--merge-gate", dest="strict", action="store_true", help="Strict merge-gate mode: fail closed on ABSTAIN as well as FAIL")
     r.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
     r.set_defaults(func=cmd_run)
 
@@ -345,6 +404,10 @@ def build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--viewport", default="", help="Viewport preset ('mobile', 'desktop') or 'WxH'")
     fl.add_argument("--out", default="", help="Output directory for flow_report.json, flow_report.md, and keyframes")
     fl.add_argument("--no-systemone", action="store_true", help="Skip multi-frame /v1/systemone temporal evaluation")
+    fl.add_argument("--require-five-states", action="store_true", help="Require all 5 canonical UI states (empty, loading, streaming, error, dense) to be visited and pass")
+    fl.add_argument("--required-states", default="", help="Comma-separated required state names/kinds for flow coverage")
+    fl.add_argument("--no-slop-check", action="store_true", help="Disable deterministic generic-AI-slop DOM/CSS/copy check")
+    fl.add_argument("--strict", "--merge-gate", dest="strict", action="store_true", help="Strict merge-gate mode: fail closed on ABSTAIN as well as FAIL")
     fl.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
     fl.set_defaults(func=cmd_flow)
     return p

@@ -190,6 +190,16 @@ def render_flow_markdown_report(report: FlowReport) -> str:
         f"| **Total CLS** | `{report.cls_total:.4f}` (budget `<= {report.max_cls:.2f}`) |",
         f"| **Console Errors** | `{len(report.console_errors)}` |",
         f"| **Failed Requests (>=400)** | `{len(report.failed_requests)}` |",
+        f"| **Peak Horizontal Overflow** | `+{report.overflow_x_px} px` |",
+        f"| **Generic-Slop Flags** | `{report.slop_flag_count}` |",
+    ])
+    if report.state_coverage and report.state_coverage.get("required"):
+        cov = report.state_coverage
+        lines.append(
+            f"| **State Coverage** | `{cov.get('verdict', 'SKIP')}` "
+            f"({len(cov.get('covered') or [])}/{len(cov.get('required') or [])} states) |"
+        )
+    lines.extend([
         "",
         "## Step Telemetry",
         "",

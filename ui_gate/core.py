@@ -45,6 +45,8 @@ class GateContext:
     config: GateConfig
     mode: str = "fast"  # "fast" (Tiers 1-3, escalate only on abstain/fail if VLM configured) | "signoff" (always Tier 4)
     media_root: Path | None = None
+    required_states: tuple[str, ...] = ()
+    strict: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -55,9 +57,12 @@ class GateReport:
     overall_verdict: str
     elapsed_ms: float
     samples: list[ScreenSample]
+    state_coverage: dict[str, Any] | None = None
+    findings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         rule_buckets: dict[str, list[str]] = {}
+        guardrail_buckets: dict[str, list[str]] = {}
         for s in self.samples:
             t1 = s.tier_results.get("tier1_dom")
             if t1 and isinstance(t1.metrics, dict):
@@ -65,10 +70,20 @@ class GateReport:
                 if isinstance(rules, dict):
                     for rule_id, verdict in rules.items():
                         rule_buckets.setdefault(str(rule_id), []).append(str(verdict))
+                g_rules = t1.metrics.get("guardrailRules")
+                if isinstance(g_rules, dict):
+                    for rule_id, verdict in g_rules.items():
+                        guardrail_buckets.setdefault(str(rule_id), []).append(str(verdict))
         runtime_invariants = {
             rule_id: aggregate_verdict(verdicts)
             for rule_id, verdicts in rule_buckets.items()
         }
+        guardrail_rules = {
+            rule_id: aggregate_verdict(verdicts)
+            for rule_id, verdicts in guardrail_buckets.items()
+        }
+        if self.state_coverage and self.state_coverage.get("verdict") != "SKIP":
+            guardrail_rules["UI-T1-FIVE-STATE"] = str(self.state_coverage["verdict"])
         out: dict[str, Any] = {
             "mode": self.mode,
             "target_url": self.target_url,
@@ -97,6 +112,12 @@ class GateReport:
         }
         if runtime_invariants:
             out["runtime_invariants"] = runtime_invariants
+        if guardrail_rules:
+            out["guardrail_rules"] = guardrail_rules
+        if self.state_coverage and self.state_coverage.get("required"):
+            out["state_coverage"] = self.state_coverage
+        if self.findings:
+            out["findings"] = list(self.findings)
         return out
 
 
@@ -151,6 +172,8 @@ def run_pipeline(
     tiers: Iterable[str] | None = None,
 ) -> GateReport:
     """Execute registered tier plugins functionally across all captured screen samples."""
+    from .tiers.tier1_guardrails import evaluate_state_coverage, parse_required_states
+
     t0 = time.perf_counter()
     ordered = registry.ordered(include=tiers)
     all_verdicts: list[str] = []
@@ -161,10 +184,28 @@ def run_pipeline(
             sample.tier_results[plugin.name] = res
             all_verdicts.append(res.verdict)
 
+    req_states = ctx.required_states or parse_required_states(
+        ctx.config.required_states,
+        require_five_states=ctx.config.require_five_states,
+    )
+    coverage: dict[str, Any] | None = None
+    report_findings: list[str] = []
+    if req_states:
+        coverage = evaluate_state_coverage(samples, req_states)
+        all_verdicts.append(str(coverage["verdict"]))
+        report_findings.extend(list(coverage.get("findings") or []))
+
+    overall = aggregate_verdict(all_verdicts)
+    if (ctx.strict or ctx.config.strict_merge_gate) and overall == "ABSTAIN":
+        overall = "FAIL"
+        report_findings.append("Strict merge gate rejected ABSTAIN verdict")
+
     return GateReport(
         mode=ctx.mode,
         target_url=target_url,
-        overall_verdict=aggregate_verdict(all_verdicts),
+        overall_verdict=overall,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         samples=samples,
+        state_coverage=coverage,
+        findings=report_findings,
     )

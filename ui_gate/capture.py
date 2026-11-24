@@ -19,6 +19,13 @@ from PIL import Image
 from .config import GateConfig
 from .core import ScreenSample
 from .tiers.tier1_dom import build_tier1_dom_probe_js
+from .tiers.tier1_guardrails import (
+    PERF_INIT_INSTRUMENTATION_JS,
+    READ_PERF_METRICS_JS,
+    build_slop_probe_js,
+    normalize_ui_state,
+    parse_required_states,
+)
 from .tiers.tier1_runtime import (
     RULE_DOM_CHURN,
     RULE_EVENT_IDEMPOTENCY,
@@ -195,12 +202,15 @@ class StateAction:
 
 @dataclass(frozen=True)
 class StateSpec:
-    """Declarative interactive UI state (modal, drawer, tab, popover) to capture and audit."""
+    """Declarative interactive UI state (modal, drawer, tab, popover, or 5-state view) to capture and audit."""
 
     name: str
     label: str = ""
+    ui_state: str = ""
     actions: tuple[StateAction, ...] = ()
     settle_ms: int = 300
+    budget_ms: float | None = None
+    max_cls_delta: float | None = None
     close_key: str = ""
     close_click: str = ""
     close_actions: tuple[StateAction, ...] = ()
@@ -215,6 +225,8 @@ class StateSpec:
         raw_name = str(data.get("name") or data.get("slug") or f"state-{index}").strip()
         name = _slugify(raw_name, fallback=f"state-{index}")
         label = str(data.get("label") or raw_name or name).strip()
+        raw_ui_state = str(data.get("ui_state") or data.get("state_kind") or "").strip()
+        ui_state = normalize_ui_state(raw_ui_state) or raw_ui_state.lower() or (normalize_ui_state(name) or normalize_ui_state(label) or "")
 
         actions: list[StateAction] = []
         raw_actions = data.get("actions")
@@ -252,12 +264,17 @@ class StateSpec:
         vps = tuple(str(v).strip().lower() for v in vps_raw if str(v).strip())
         raw_rt = data.get("runtime_checks")
         rt_dict = dict(raw_rt) if isinstance(raw_rt, dict) else None
+        budget_raw = data.get("budget_ms")
+        cls_delta_raw = data.get("max_cls_delta")
 
         return cls(
             name=name,
             label=label,
+            ui_state=ui_state,
             actions=tuple(actions),
             settle_ms=int(data.get("settle_ms", 300)),
+            budget_ms=float(budget_raw) if budget_raw is not None else None,
+            max_cls_delta=float(cls_delta_raw) if cls_delta_raw is not None else None,
             close_key=str(data.get("close_key", "")).strip(),
             close_click=str(data.get("close_click", "")).strip(),
             close_actions=tuple(close_actions),
@@ -274,6 +291,9 @@ class StateSweepConfig:
     states: tuple[StateSpec, ...] = ()
     include_default: bool = True
     default_label: str = "default"
+    default_ui_state: str = ""
+    require_five_states: bool = False
+    required_states: tuple[str, ...] = ()
     runtime_checks: dict[str, Any] | None = None
     default_runtime_checks: dict[str, Any] | None = None
 
@@ -283,6 +303,9 @@ class StateSweepConfig:
             raw_states = data
             include_default = True
             default_label = "default"
+            default_ui_state = ""
+            require_five_states = False
+            required_states: tuple[str, ...] = ()
             rt_dict = None
             default_rt_dict = None
         elif isinstance(data, dict):
@@ -291,6 +314,13 @@ class StateSweepConfig:
                 raise ValueError("States config object must contain a 'states' list")
             include_default = bool(data.get("include_default", True))
             default_label = str(data.get("default_label", "default")).strip() or "default"
+            raw_def_state = str(data.get("default_ui_state") or "").strip()
+            default_ui_state = normalize_ui_state(raw_def_state) or raw_def_state.lower() or (normalize_ui_state(default_label) or "")
+            require_five_states = bool(data.get("require_five_states", False))
+            required_states = parse_required_states(
+                data.get("required_states"),
+                require_five_states=require_five_states,
+            )
             raw_rt = data.get("runtime_checks")
             rt_dict = dict(raw_rt) if isinstance(raw_rt, dict) else None
             raw_def_rt = data.get("default_runtime_checks")
@@ -303,6 +333,9 @@ class StateSweepConfig:
             states=specs,
             include_default=include_default,
             default_label=default_label,
+            default_ui_state=default_ui_state,
+            require_five_states=require_five_states,
+            required_states=required_states,
             runtime_checks=rt_dict,
             default_runtime_checks=default_rt_dict,
         )
@@ -401,6 +434,20 @@ def _build_probe_for_cfg(cfg: GateConfig, viewport_width: int = 0, viewport_heig
     )
 
 
+def _build_slop_probe_for_cfg(cfg: GateConfig) -> str:
+    ignore_parts = [p for p in (cfg.slop_ignore_selector, cfg.emoji_ignore_selector) if p]
+    return build_slop_probe_js(
+        ", ".join(ignore_parts),
+        max_gradient_text=cfg.max_gradient_text,
+        max_neon_glows=cfg.max_neon_glows,
+        max_glass_surfaces=cfg.max_glass_surfaces,
+        max_nested_boxes=cfg.max_nested_boxes,
+        max_badge_cluster=cfg.max_badge_cluster,
+        max_font_families=cfg.max_font_families,
+        max_non_composited_animations=cfg.max_non_composited_animations,
+    )
+
+
 async def _capture_async(
     url: str,
     out_dir: Path,
@@ -445,7 +492,7 @@ async def _capture_async(
                 any_runtime_enabled = True
 
     port = _free_port()
-    first_w, first_h, _ = viewports[0]
+    first_w, first_h, first_is_mobile = viewports[0]
     proc = subprocess.Popen(
         [
             cfg.chromium_bin,
@@ -477,10 +524,15 @@ async def _capture_async(
 
         cid = 0
         console_errors: list[dict[str, str]] = []
+        load_event_fired = False
 
         def record_cdp_event(msg: dict) -> None:
+            nonlocal load_event_fired
             method = msg.get("method")
             params = msg.get("params") or {}
+            if method == "Page.loadEventFired":
+                load_event_fired = True
+                return
             if method == "Runtime.consoleAPICalled":
                 if str(params.get("type") or "").lower() == "error":
                     parts: list[str] = []
@@ -697,6 +749,10 @@ async def _capture_async(
                     return True
 
                 if act.action == "eval":
+                    try:
+                        await eval_js("if (window.__uiGatePerf) window.__uiGatePerf.lastHarnessInputMs = performance.now();")
+                    except Exception:
+                        pass
                     res = await eval_js(act.expr, await_promise=True)
                     await wait_paint()
                     return bool(res) if res is not None else True
@@ -745,6 +801,14 @@ async def _capture_async(
                         }
                 return summarize_runtime_metrics(results)
 
+            async def read_perf() -> dict[str, Any]:
+                try:
+                    await eval_js(PERF_INIT_INSTRUMENTATION_JS)
+                    res = await eval_js(READ_PERF_METRICS_JS)
+                    return res if isinstance(res, dict) else {}
+                except Exception:
+                    return {}
+
             async def capture_one(
                 idx_num: int,
                 tab_slug: str,
@@ -753,8 +817,14 @@ async def _capture_async(
                 vh: int,
                 err_slice_start: int = 0,
                 state_name: str = "",
+                ui_state: str = "",
                 action_error: str = "",
                 state_rt: RuntimeChecksConfig | None = None,
+                cls_before: float = 0.0,
+                nav_latency_ms: float | None = None,
+                state_action_ms: float | None = None,
+                state_budget_ms: float | None = None,
+                state_max_cls_delta: float | None = None,
             ) -> ScreenSample:
                 slug = f"{idx_num:02d}-{tab_slug}-{vw}x{vh}"
                 ev = await send(
@@ -764,8 +834,54 @@ async def _capture_async(
                 dom_metrics = ev.get("result", {}).get("value", {}) or {}
                 if state_name:
                     dom_metrics["stateName"] = state_name
+                resolved_ui_state = ui_state or normalize_ui_state(state_name) or normalize_ui_state(label) or ""
+                if resolved_ui_state:
+                    dom_metrics["uiState"] = resolved_ui_state
                 if action_error:
                     dom_metrics["stateActionError"] = action_error
+
+                # CDP performance & CLS metrics
+                await wait_paint()
+                perf = await read_perf()
+                if perf:
+                    cls_total = float(perf.get("clsTotal") or 0.0)
+                    dom_metrics["clsTotal"] = round(cls_total, 6)
+                    dom_metrics["clsDelta"] = round(max(0.0, cls_total - float(cls_before or 0.0)), 6)
+                    dom_metrics["clsEntries"] = list(perf.get("clsEntries") or [])
+                    if perf.get("fcpMs") is not None:
+                        dom_metrics["fcpMs"] = float(perf["fcpMs"])
+                    if perf.get("lcpMs") is not None:
+                        dom_metrics["lcpMs"] = float(perf["lcpMs"])
+                    if perf.get("domContentLoadedMs") is not None:
+                        dom_metrics["domContentLoadedMs"] = float(perf["domContentLoadedMs"])
+                    if perf.get("loadEventMs") is not None:
+                        dom_metrics["loadEventMs"] = float(perf["loadEventMs"])
+                    if perf.get("ttfbMs") is not None:
+                        dom_metrics["ttfbMs"] = float(perf["ttfbMs"])
+                    dom_metrics["longTaskCount"] = int(perf.get("longTaskCount") or 0)
+                    dom_metrics["maxLongTaskMs"] = float(perf.get("maxLongTaskMs") or 0.0)
+                if nav_latency_ms is not None:
+                    dom_metrics["navLatencyMs"] = round(float(nav_latency_ms), 1)
+                if state_action_ms is not None:
+                    dom_metrics["stateActionMs"] = round(float(state_action_ms), 1)
+                if state_budget_ms is not None:
+                    dom_metrics["stateBudgetMs"] = float(state_budget_ms)
+                if state_max_cls_delta is not None:
+                    dom_metrics["stateMaxClsDelta"] = float(state_max_cls_delta)
+
+                # Deterministic generic-AI-slop DOM/CSS/copy probe
+                if cfg.slop_check:
+                    try:
+                        slop_ev = await send(
+                            "Runtime.evaluate",
+                            {"expression": _build_slop_probe_for_cfg(cfg), "returnByValue": True},
+                        )
+                        slop_metrics = slop_ev.get("result", {}).get("value", {}) or {}
+                        if isinstance(slop_metrics, dict):
+                            dom_metrics.update(slop_metrics)
+                    except Exception:
+                        pass
+
                 shot = await send("Page.captureScreenshot", {"format": "png"})
                 raw_path = out_dir / f"{slug}.png"
                 raw_path.write_bytes(base64.b64decode(shot["data"]))
@@ -800,6 +916,10 @@ async def _capture_async(
             await send("Runtime.enable")
             await send("Network.enable")
             await send("Network.setCacheDisabled", {"cacheDisabled": True})
+            await send(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": PERF_INIT_INSTRUMENTATION_JS},
+            )
             if any_runtime_enabled:
                 await send(
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -810,21 +930,43 @@ async def _capture_async(
             if css_b64 is not None:
                 await send("Fetch.enable", {"patterns": [{"urlPattern": override_pattern}]})
 
-            dpr = 2 if first_w < 900 else 1
+            dpr = 2 if first_is_mobile else 1
             await send("Emulation.setDeviceMetricsOverride", {
-                "width": first_w, "height": first_h, "deviceScaleFactor": dpr, "mobile": first_w < 900,
+                "width": first_w, "height": first_h, "deviceScaleFactor": dpr, "mobile": first_is_mobile,
             })
+            load_event_fired = False
+            nav_t0 = time.perf_counter()
             await send("Page.navigate", {"url": nav_url})
-            await drain(settle_s)
+            load_wait_deadline = nav_t0 + max(1.0, settle_s + 5.0)
+            while not load_event_fired and time.perf_counter() < load_wait_deadline:
+                await drain(0.05)
+            nav_latency_ms = (time.perf_counter() - nav_t0) * 1000.0
+            remaining_settle = max(0.0, settle_s - (time.perf_counter() - nav_t0))
+            if remaining_settle > 0:
+                await drain(remaining_settle)
 
             samples: list[ScreenSample] = []
             idx = 0
-            for vw, vh, is_mobile in viewports:
+            for vp_idx, (vw, vh, is_mobile) in enumerate(viewports):
                 vp_key = f"{vw}x{vh}"
-                await send("Emulation.setDeviceMetricsOverride", {
-                    "width": vw, "height": vh, "deviceScaleFactor": 2 if is_mobile else 1, "mobile": is_mobile,
-                })
-                await drain(0.35)
+                if vp_idx > 0:
+                    try:
+                        await eval_js("if (window.__uiGatePerf) window.__uiGatePerf.suppressCls = true;")
+                    except Exception:
+                        pass
+                    await send("Emulation.setDeviceMetricsOverride", {
+                        "width": vw, "height": vh, "deviceScaleFactor": 2 if is_mobile else 1, "mobile": is_mobile,
+                    })
+                    await drain(0.35)
+                    await wait_paint()
+                    try:
+                        await eval_js(
+                            "if (typeof window.__uiGatePerfFlush === 'function') window.__uiGatePerfFlush();"
+                            "if (window.__uiGatePerf) { window.__uiGatePerf.cls = 0; window.__uiGatePerf.clsEntries = []; window.__uiGatePerf.suppressCls = false; }"
+                        )
+                    except Exception:
+                        pass
+                vp_base_cls = 0.0
 
                 if state_sweep is not None:
                     if state_sweep.include_default:
@@ -838,7 +980,10 @@ async def _capture_async(
                                 vh,
                                 err_slice_start=0 if idx == 1 else len(console_errors),
                                 state_name=state_sweep.default_label,
+                                ui_state=state_sweep.default_ui_state,
                                 state_rt=_resolve_state_rt(state_sweep.default_runtime_checks),
+                                cls_before=vp_base_cls,
+                                nav_latency_ms=nav_latency_ms if idx == 1 else None,
                             )
                         )
                     for st in state_sweep.states:
@@ -847,9 +992,14 @@ async def _capture_async(
                         err_start = len(console_errors)
                         skipped_optional = False
                         action_error = ""
+                        cls_before_state = float((await read_perf()).get("clsTotal") or 0.0)
+                        action_active_ms = 0.0
                         try:
                             for act in st.actions:
+                                act_t0 = time.perf_counter()
                                 ok = await run_state_action(act)
+                                if act.action != "sleep":
+                                    action_active_ms += (time.perf_counter() - act_t0) * 1000.0
                                 if not ok and st.optional:
                                     skipped_optional = True
                                     break
@@ -873,32 +1023,56 @@ async def _capture_async(
                                     vh,
                                     err_slice_start=err_start,
                                     state_name=st.name,
+                                    ui_state=st.ui_state,
                                     action_error=action_error,
                                     state_rt=_resolve_state_rt(st.runtime_checks),
+                                    cls_before=cls_before_state,
+                                    nav_latency_ms=nav_latency_ms if idx == 1 else None,
+                                    state_action_ms=action_active_ms if st.actions else None,
+                                    state_budget_ms=st.budget_ms,
+                                    state_max_cls_delta=st.max_cls_delta,
                                 )
                             )
 
                         # Best-effort teardown: close overlays via key/click first, then run any post-close restore actions
-                        try:
-                            if st.close_key:
-                                await dispatch_key(st.close_key)
-                                await drain(0.1)
-                            if st.close_click:
-                                await eval_js(f"document.querySelector({json.dumps(st.close_click)})?.click()")
-                                await drain(0.1)
-                            for c_act in st.close_actions:
-                                await run_state_action(c_act)
-                            if st.close_actions or st.close_key or st.close_click:
-                                await drain(0.15)
+                        if st.close_actions or st.close_key or st.close_click:
+                            try:
+                                await eval_js("if (window.__uiGatePerf) window.__uiGatePerf.suppressCls = true;")
+                            except Exception:
+                                pass
+                            try:
+                                if st.close_key:
+                                    await dispatch_key(st.close_key)
+                                    await drain(0.1)
+                                if st.close_click:
+                                    await eval_js(f"document.querySelector({json.dumps(st.close_click)})?.click()")
+                                    await drain(0.15)
+                                for c_act in st.close_actions:
+                                    await run_state_action(c_act)
+                                await drain(0.25)
                                 await wait_paint()
-                        except Exception:
-                            pass
+                            except Exception:
+                                pass
+                            finally:
+                                try:
+                                    await eval_js(
+                                        "if (typeof window.__uiGatePerfFlush === 'function') window.__uiGatePerfFlush();"
+                                        "if (window.__uiGatePerf) window.__uiGatePerf.suppressCls = false;"
+                                    )
+                                except Exception:
+                                    pass
                 else:
                     views = click_selectors or [("default", "")]
                     for tab_slug, selector in views:
+                        tab_cls_before = vp_base_cls
+                        tab_action_ms: float | None = None
                         if selector:
+                            tab_cls_before = float((await read_perf()).get("clsTotal") or 0.0)
                             sel_js = json.dumps(selector)
+                            tab_t0 = time.perf_counter()
                             await send("Runtime.evaluate", {"expression": f"document.querySelector({sel_js})?.click()"})
+                            await wait_paint()
+                            tab_action_ms = (time.perf_counter() - tab_t0) * 1000.0
                             await drain(0.6)
                         idx += 1
                         samples.append(
@@ -910,6 +1084,9 @@ async def _capture_async(
                                 vh,
                                 err_slice_start=0,
                                 state_name=tab_slug,
+                                cls_before=tab_cls_before,
+                                nav_latency_ms=nav_latency_ms if idx == 1 else None,
+                                state_action_ms=tab_action_ms,
                             )
                         )
             return samples

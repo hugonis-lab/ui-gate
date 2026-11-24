@@ -16,6 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UI_GATE_VIEWPORTS: ${{ vars.UI_GATE_VIEWPORTS || '374x844,768x720,820x1180,1024x768,1280x800' }}
+      UI_GATE_STATES_FILE: ${{ vars.UI_GATE_STATES_FILE || '' }}
+      UI_GATE_REQUIRE_FIVE_STATES: ${{ vars.UI_GATE_REQUIRE_FIVE_STATES || '0' }}
+      UI_GATE_MAX_CLS: ${{ vars.UI_GATE_MAX_CLS || '0.10' }}
+      UI_GATE_MAX_LOAD_MS: ${{ vars.UI_GATE_MAX_LOAD_MS || '5000' }}
+      UI_GATE_MAX_ACTION_MS: ${{ vars.UI_GATE_MAX_ACTION_MS || '1000' }}
+      UI_GATE_STRICT: ${{ vars.UI_GATE_STRICT || '1' }}
       UI_GATE_SYSTEMONE_URL: ${{ vars.UI_GATE_SYSTEMONE_URL || '' }}
       UI_GATE_VLM_URL: ${{ vars.UI_GATE_VLM_URL || '' }}
       UI_GATE_VLM_MODEL: ${{ vars.UI_GATE_VLM_MODEL || '' }}
@@ -40,11 +46,20 @@ jobs:
           if [ -n "${UI_GATE_VLM_URL}" ] && [ -n "${UI_GATE_VLM_MODEL}" ]; then
             MODE="signoff"
           fi
+          EXTRA_ARGS=()
+          if [ -n "${UI_GATE_STATES_FILE}" ] && [ -f "${UI_GATE_STATES_FILE}" ]; then
+            EXTRA_ARGS+=(--states-file "${UI_GATE_STATES_FILE}")
+          fi
+          if [ "${UI_GATE_REQUIRE_FIVE_STATES}" = "1" ]; then
+            EXTRA_ARGS+=(--require-five-states)
+          fi
           ui-gate run "__TARGET_URL__" \\
             --mode "$MODE" \\
             --viewports "${UI_GATE_VIEWPORTS}" \\
+            --merge-gate \\
             --out-dir ui-gate-artifacts \\
-            --report-json ui-gate-artifacts/report.json
+            --report-json ui-gate-artifacts/report.json \\
+            "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 
       - name: Stop preview server
         if: always()
@@ -66,9 +81,16 @@ fi
 
 MODE="${UI_GATE_MODE:-fast}"
 VIEWPORTS="${UI_GATE_VIEWPORTS:-374x844,768x720,820x1180,1024x768,1280x800}"
+EXTRA_ARGS=()
+if [ -n "${UI_GATE_STATES_FILE:-}" ] && [ -f "${UI_GATE_STATES_FILE}" ]; then
+  EXTRA_ARGS+=(--states-file "${UI_GATE_STATES_FILE}")
+fi
+if [ "${UI_GATE_REQUIRE_FIVE_STATES:-0}" = "1" ]; then
+  EXTRA_ARGS+=(--require-five-states)
+fi
 
 echo "[ui-gate] Auditing ${UI_GATE_URL} (mode=${MODE}, viewports=${VIEWPORTS})..."
-ui-gate run "${UI_GATE_URL}" --mode "${MODE}" --viewports "${VIEWPORTS}"
+ui-gate run "${UI_GATE_URL}" --mode "${MODE}" --viewports "${VIEWPORTS}" --merge-gate "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 """
 
 
