@@ -149,14 +149,42 @@ def build_emoji_probe_js(emoji_ignore_selector: str = "") -> str:
     )
 
 
-def build_tier1_dom_probe_js(emoji_ignore_selector: str = "") -> str:
-    """Build full Tier 1 DOM probe JS with geometry, Fitts, APCA, and zero-emoji checks."""
+def build_tier1_dom_probe_js(
+    emoji_ignore_selector: str = "",
+    *,
+    min_apca_body_lc: int = 60,
+    min_apca_large_lc: int = 45,
+    min_modal_apca_body_lc: int = 45,
+    min_modal_apca_large_lc: int = 35,
+    min_modal_opacity: float = 0.90,
+    min_modal_bg_alpha: float = 0.88,
+    min_modal_backdrop_alpha: float = 0.35,
+    vertical_clip_tolerance_px: int = 2,
+    max_overlap_area_px: int = 16,
+) -> str:
+    """Build full Tier 1 DOM probe JS with geometry, clipping, flex-shrink, modal opacity, APCA, and zero-emoji checks."""
     scanner_body = _EMOJI_SCANNER_FN_JS.replace("__EMOJI_IGNORE_SELECTOR__", json.dumps(emoji_ignore_selector or ""))
-    return _TIER1_DOM_PROBE_TEMPLATE.replace("__EMOJI_SCANNER_BLOCK__", scanner_body)
+    probe_cfg = json.dumps({
+        "minApcaBodyLc": int(min_apca_body_lc),
+        "minApcaLargeLc": int(min_apca_large_lc),
+        "minModalApcaBodyLc": int(min_modal_apca_body_lc),
+        "minModalApcaLargeLc": int(min_modal_apca_large_lc),
+        "minModalOpacity": float(min_modal_opacity),
+        "minModalBgAlpha": float(min_modal_bg_alpha),
+        "minModalBackdropAlpha": float(min_modal_backdrop_alpha),
+        "verticalClipTolerancePx": int(vertical_clip_tolerance_px),
+        "maxOverlapAreaPx": int(max_overlap_area_px),
+    })
+    return (
+        _TIER1_DOM_PROBE_TEMPLATE
+        .replace("__TIER1_PROBE_CONFIG__", probe_cfg)
+        .replace("__EMOJI_SCANNER_BLOCK__", scanner_body)
+    )
 
 
 _TIER1_DOM_PROBE_TEMPLATE = r"""
 (() => {
+  const CFG = __TIER1_PROBE_CONFIG__;
   const vw = window.innerWidth, vh = window.innerHeight;
   const docOverflowX = Math.max(0, document.documentElement.scrollWidth - vw);
 
@@ -192,11 +220,49 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     return (right > left && bottom > top) ? { left, top, right, bottom, width: right - left, height: bottom - top } : null;
   };
 
+  const isVisuallyHidden = (el, s, r) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 6) {
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      if (/\b(sr-only|visually-hidden|screen-reader-text|screen-reader-only)\b/i.test(cls)) return true;
+      const cs = cur === el ? s : getComputedStyle(cur);
+      const cr = cur === el ? r : cur.getBoundingClientRect();
+      if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || cs.clip === 'rect(0, 0, 0, 0)') return true;
+      if ((cs.clipPath || '').includes('inset(50%')) return true;
+      if (cr.width <= 1 && cr.height <= 1 && (cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden')) return true;
+      cur = cur.parentElement;
+      depth++;
+    }
+    return false;
+  };
+
+  const isIntentionalEllipsisOrClamp = (el, s) => {
+    const fs = parseFloat(s.fontSize) || 14;
+    if (s.textOverflow === 'ellipsis' && (s.whiteSpace === 'nowrap' || s.whiteSpace === 'pre')) {
+      const overhang = el.scrollHeight - el.clientHeight;
+      if (el.clientHeight >= Math.floor(fs * 1.05) && overhang <= Math.max(4, Math.ceil(fs * 0.35))) {
+        return true;
+      }
+    }
+    const clampRaw = (
+      (typeof s.getPropertyValue === 'function' ? (s.getPropertyValue('-webkit-line-clamp') || s.getPropertyValue('line-clamp')) : '') ||
+      s.webkitLineClamp ||
+      s.lineClamp ||
+      ''
+    ).trim();
+    const clampVal = parseInt(clampRaw, 10);
+    if (clampVal > 0 && el.clientHeight >= Math.floor(fs * 1.05)) {
+      return true;
+    }
+    return false;
+  };
+
   const interactives = Array.from(document.querySelectorAll('button, a, input, select, textarea, [role="button"], [role="tab"]'))
     .map(el => {
       const r = el.getBoundingClientRect();
       const s = getComputedStyle(el);
-      const vr = (r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0.05)
+      const vr = (r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) > 0.05 && !isVisuallyHidden(el, s, r))
         ? visibleClipRect(el, r)
         : null;
       return { el, r, vr, s };
@@ -210,22 +276,55 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     if (w < 24 || h < 24) sub24.push({ el: labelOf(el), w, h });
   }
 
+  const activeDialogLayers = Array.from(
+    document.querySelectorAll('[role="dialog"], dialog[open], .modal, .drawer, [aria-modal="true"]')
+  ).filter((el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 20 && r.height > 20 && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) > 0.01;
+  });
+  const dialogLayerOf = (el) => {
+    let best = null;
+    for (const dlg of activeDialogLayers) {
+      if (dlg === el || dlg.contains(el)) {
+        if (!best || best.contains(dlg)) best = dlg;
+      }
+    }
+    return best;
+  };
+
   const overlaps = [];
   for (let i = 0; i < interactives.length; i++) {
     for (let j = i + 1; j < interactives.length; j++) {
       const a = interactives[i], b = interactives[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (dialogLayerOf(a.el) !== dialogLayerOf(b.el)) continue;
       const ix = Math.max(0, Math.min(a.vr.right, b.vr.right) - Math.max(a.vr.left, b.vr.left));
       const iy = Math.max(0, Math.min(a.vr.bottom, b.vr.bottom) - Math.max(a.vr.top, b.vr.top));
-      if (ix * iy > 16) {
+      if (ix * iy > CFG.maxOverlapAreaPx) {
         overlaps.push({ a: labelOf(a.el), b: labelOf(b.el), area: Math.round(ix * iy) });
       }
     }
   }
 
   const parseRGB = (c) => {
-    const m = c && c.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-    return m ? [+m[1], +m[2], +m[3], m[4] !== undefined ? +m[4] : 1] : null;
+    if (!c || c === 'transparent') return [0, 0, 0, 0];
+    const m = c.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i);
+    if (!m) return null;
+    let alpha = 1;
+    if (m[4] !== undefined) {
+      alpha = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+    }
+    return [Math.round(+m[1]), Math.round(+m[2]), Math.round(+m[3]), Number.isNaN(alpha) ? 1 : alpha];
+  };
+  const compositeOver = (fg, bg) => {
+    const a = Math.max(0, Math.min(1, fg[3]));
+    return [
+      Math.round(fg[0] * a + bg[0] * (1 - a)),
+      Math.round(fg[1] * a + bg[1] * (1 - a)),
+      Math.round(fg[2] * a + bg[2] * (1 - a)),
+      1,
+    ];
   };
   const apcaLc = (fg, bg) => {
     const yOf = ([r, g, b]) => 0.2126729 * Math.pow(r / 255, 2.4) + 0.7151522 * Math.pow(g / 255, 2.4) + 0.0721750 * Math.pow(b / 255, 2.4);
@@ -237,14 +336,36 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     if (Math.abs(sapc) < 0.1) return 0;
     return Math.abs((sapc > 0 ? sapc - 0.027 : sapc + 0.027) * 100);
   };
-  const effectiveBg = (el) => {
+  const effectiveCssOpacity = (el) => {
+    let op = 1;
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      const rgb = parseRGB(getComputedStyle(cur).backgroundColor);
-      if (rgb && rgb[3] > 0.5) return rgb;
+      const v = parseFloat(getComputedStyle(cur).opacity);
+      if (!Number.isNaN(v)) op *= v;
       cur = cur.parentElement;
     }
-    return [14, 17, 23, 1];
+    return op;
+  };
+  const effectiveBg = (el) => {
+    const layers = [];
+    let cur = el;
+    let base = [14, 17, 23, 1];
+    while (cur && cur.nodeType === 1) {
+      const rgb = parseRGB(getComputedStyle(cur).backgroundColor);
+      if (rgb && rgb[3] > 0.01) {
+        if (rgb[3] >= 0.99) {
+          base = [rgb[0], rgb[1], rgb[2], 1];
+          break;
+        }
+        layers.push(rgb);
+      }
+      cur = cur.parentElement;
+    }
+    let out = base;
+    for (let i = layers.length - 1; i >= 0; i--) {
+      out = compositeOver(layers[i], out);
+    }
+    return out;
   };
 
   const lowApca = [];
@@ -255,13 +376,15 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
     if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none' || r.bottom < 0 || r.top > vh) continue;
-    const fg = parseRGB(s.color);
-    if (!fg) continue;
+    if (isVisuallyHidden(el, s, r)) continue;
+    const fgRaw = parseRGB(s.color);
+    if (!fgRaw) continue;
     const bg = effectiveBg(el);
+    const fg = compositeOver([fgRaw[0], fgRaw[1], fgRaw[2], fgRaw[3] * effectiveCssOpacity(el)], bg);
     const lc = apcaLc(fg, bg);
     textChecked++;
     const fs = parseFloat(s.fontSize) || 14;
-    const minLc = fs >= 18 ? 45 : 60;
+    const minLc = fs >= 18 ? CFG.minApcaLargeLc : CFG.minApcaBodyLc;
     if (lc < minLc) {
       lowApca.push({ el: labelOf(el), fs: Math.round(fs), lc: Math.round(lc) });
     }
@@ -274,8 +397,278 @@ _TIER1_DOM_PROBE_TEMPLATE = r"""
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
     if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none' || r.bottom < 0 || r.top > vh) continue;
+    if (isVisuallyHidden(el, s, r)) continue;
     if (el.scrollWidth > el.clientWidth + 3 && s.overflowX === 'hidden' && s.textOverflow !== 'ellipsis') {
       clipped.push({ el: labelOf(el), scrollW: el.scrollWidth, clientW: el.clientWidth });
+    }
+  }
+
+  // Deterministic vertical text/box clipping & flex-shrink collapse detection
+  const vTol = CFG.verticalClipTolerancePx;
+  const SKIP_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'PATH', 'G', 'CIRCLE', 'RECT',
+    'LINE', 'POLYGON', 'POLYLINE', 'DEFS', 'USE', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS',
+    'IFRAME', 'BR', 'HR', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP',
+    'SOURCE', 'TRACK', 'LINK', 'META',
+  ]);
+  const verticalClipped = [];
+  const flexShrinkCollapsed = [];
+  if (document.body) {
+    for (const el of document.body.querySelectorAll('*')) {
+      if (SKIP_TAGS.has(el.tagName)) continue;
+      const ch = el.clientHeight;
+      const sh = el.scrollHeight;
+      if (ch <= 0 || sh <= ch + vTol) continue;
+      if (el.closest('svg')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+      const s = getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) <= 0.01) continue;
+      if (isVisuallyHidden(el, s, r)) continue;
+      const oy = s.overflowY;
+      if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') continue;
+      if (!visibleClipRect(el, r)) continue;
+      const visTxt = (el.innerText || '').trim();
+      if (!visTxt) continue;
+      if (el.getAttribute('aria-hidden') === 'true' && visTxt.length <= 3) continue;
+      if (isIntentionalEllipsisOrClamp(el, s)) continue;
+
+      const isHiddenVertical = oy === 'hidden' || oy === 'clip';
+      if (isHiddenVertical) {
+        verticalClipped.push({
+          el: labelOf(el),
+          scrollH: Math.round(sh),
+          clientH: Math.round(ch),
+          deltaH: Math.round(sh - ch),
+          overflowY: oy,
+        });
+      }
+
+      const parent = el.parentElement;
+      const ps = parent ? getComputedStyle(parent) : null;
+      const inFlex = Boolean(ps && (ps.display === 'flex' || ps.display === 'inline-flex'));
+      const flexShrinkVal = parseFloat(s.flexShrink);
+      const shrinkable = inFlex && (flexShrinkVal > 0 || s.minHeight === '0px');
+      if (shrinkable) {
+        let causedByFloatingChild = false;
+        if (!isHiddenVertical) {
+          for (const child of el.children) {
+            const cs = getComputedStyle(child);
+            if (cs.position !== 'absolute' && cs.position !== 'fixed') continue;
+            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+            const cr = child.getBoundingClientRect();
+            if (cr.width > 0 && cr.height > 0 && cr.bottom > r.bottom + vTol) {
+              causedByFloatingChild = true;
+              break;
+            }
+          }
+        }
+        if (!causedByFloatingChild) {
+          flexShrinkCollapsed.push({
+            el: labelOf(el),
+            scrollH: Math.round(sh),
+            clientH: Math.round(ch),
+            deltaH: Math.round(sh - ch),
+            flexShrink: Number.isNaN(flexShrinkVal) ? 0 : flexShrinkVal,
+            minHeight: s.minHeight,
+            parentDir: ps.flexDirection,
+            overflowY: oy,
+          });
+        }
+      }
+    }
+  }
+
+  // Deterministic modal/drawer surface opacity, obscuring backdrop, and modal APCA contrast checks
+  const dialogSelector = '[role="dialog"], dialog[open], .modal, .drawer, [aria-modal="true"]';
+  const dialogCandidates = Array.from(document.querySelectorAll(dialogSelector)).filter((el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return (
+      r.width > 20 &&
+      r.height > 20 &&
+      s.display !== 'none' &&
+      s.visibility !== 'hidden' &&
+      parseFloat(s.opacity) > 0.01 &&
+      r.bottom > 0 &&
+      r.top < vh &&
+      r.right > 0 &&
+      r.left < vw
+    );
+  });
+
+  const candidateSet = new Set(dialogCandidates);
+  const modalEntries = [];
+  const consumedWrappers = new Set();
+
+  for (const el of dialogCandidates) {
+    // If this candidate is a wrapper around another matched dialog/drawer candidate, pair them later from the inner element.
+    const hasInnerCandidate = dialogCandidates.some((other) => other !== el && el.contains(other));
+    if (hasInnerCandidate) {
+      consumedWrappers.add(el);
+      continue;
+    }
+    let wrapper = null;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body) {
+      if (candidateSet.has(cur)) {
+        wrapper = cur;
+        break;
+      }
+      cur = cur.parentElement;
+    }
+
+    let surface = el;
+    if (!wrapper) {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      const coversViewport = s.position === 'fixed' && r.width >= vw * 0.9 && r.height >= vh * 0.9;
+      if (coversViewport) {
+        const visKids = Array.from(el.children).filter((kid) => {
+          if (SKIP_TAGS.has(kid.tagName)) return false;
+          const kr = kid.getBoundingClientRect();
+          const ks = getComputedStyle(kid);
+          return kr.width > 20 && kr.height > 20 && ks.display !== 'none' && ks.visibility !== 'hidden';
+        });
+        if (visKids.length === 1) {
+          wrapper = el;
+          surface = visKids[0];
+        }
+      }
+    }
+    modalEntries.push({ root: wrapper || el, wrapper, surface });
+  }
+
+  const hasObscuringStyle = (st) => {
+    if (!st) return false;
+    const bg = parseRGB(st.backgroundColor);
+    const alpha = bg ? bg[3] : 0;
+    const bf = (st.backdropFilter || st.webkitBackdropFilter || '').trim();
+    const hasBlur = /blur\(\s*[1-9]\d*(?:\.\d+)?px\s*\)/i.test(bf);
+    return alpha >= CFG.minModalBackdropAlpha || (hasBlur && alpha >= 0.20);
+  };
+
+  const findObscuringBackdrop = (entry) => {
+    const { root, wrapper, surface } = entry;
+    if (wrapper) {
+      const wr = wrapper.getBoundingClientRect();
+      if (wr.width >= vw * 0.85 && wr.height >= vh * 0.85 && hasObscuringStyle(getComputedStyle(wrapper))) {
+        return true;
+      }
+    }
+    // Check native <dialog open>::backdrop
+    if (surface.tagName === 'DIALOG' || root.tagName === 'DIALOG') {
+      const dlg = surface.tagName === 'DIALOG' ? surface : root;
+      try {
+        const bdStyle = getComputedStyle(dlg, '::backdrop');
+        if (hasObscuringStyle(bdStyle)) return true;
+      } catch (_) {}
+    }
+    // Check fixed fullscreen ancestors
+    let anc = surface.parentElement;
+    while (anc && anc !== document.body && anc !== document.documentElement) {
+      const ar = anc.getBoundingClientRect();
+      const as = getComputedStyle(anc);
+      if (as.position === 'fixed' && ar.width >= vw * 0.85 && ar.height >= vh * 0.85 && hasObscuringStyle(as)) {
+        return true;
+      }
+      anc = anc.parentElement;
+    }
+    // Check fixed fullscreen sibling/overlay backdrops anywhere in body
+    if (document.body) {
+      for (const cand of document.body.querySelectorAll('.modal-backdrop, .backdrop, .drawer-backdrop, .overlay, [data-backdrop], [class*="backdrop"], [class*="overlay"]')) {
+        if (cand === surface || surface.contains(cand)) continue;
+        const cr = cand.getBoundingClientRect();
+        const cs = getComputedStyle(cand);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01) continue;
+        if (cs.position === 'fixed' && cr.width >= vw * 0.85 && cr.height >= vh * 0.85 && hasObscuringStyle(cs)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const modalIssues = [];
+  const modalLowApca = [];
+  const modalChecked = [];
+
+  for (const entry of modalEntries) {
+    const { root, wrapper, surface } = entry;
+    const sr = surface.getBoundingClientRect();
+    const ss = getComputedStyle(surface);
+    const effOpacity = effectiveCssOpacity(surface);
+    const surfRgb = parseRGB(ss.backgroundColor);
+    let surfBgAlpha = surfRgb ? surfRgb[3] : 0;
+
+    // Support opaque CSS gradient/image surfaces where backgroundColor stays transparent
+    if (surfBgAlpha === 0 && ss.backgroundImage && ss.backgroundImage !== 'none') {
+      const hasOpaqueStop = /rgb\(\s*\d+/.test(ss.backgroundImage) || /url\(/.test(ss.backgroundImage);
+      if (hasOpaqueStop) surfBgAlpha = 1;
+    }
+    // Fullscreen modal shell delegating its solid fill to its fullscreen wrapper backdrop
+    if (wrapper && surfBgAlpha < 0.05) {
+      const wr = wrapper.getBoundingClientRect();
+      if (sr.width >= wr.width * 0.9 && sr.height >= wr.height * 0.9) {
+        const wrRgb = parseRGB(getComputedStyle(wrapper).backgroundColor);
+        if (wrRgb) surfBgAlpha = Math.max(surfBgAlpha, wrRgb[3]);
+      }
+    }
+
+    const rootCls = typeof root.className === 'string' ? root.className : '';
+    const surfCls = typeof surface.className === 'string' ? surface.className : '';
+    const isModal = (
+      root.getAttribute('aria-modal') === 'true' ||
+      surface.getAttribute('aria-modal') === 'true' ||
+      root.tagName === 'DIALOG' ||
+      surface.tagName === 'DIALOG' ||
+      /\b(modal|drawer)\b/i.test(rootCls + ' ' + surfCls)
+    );
+    const coversViewportSolid = sr.width >= vw * 0.92 && sr.height >= vh * 0.92 && surfBgAlpha >= CFG.minModalBgAlpha && effOpacity >= CFG.minModalOpacity;
+    const hasBackdrop = !isModal || coversViewportSolid || findObscuringBackdrop(entry);
+
+    const reasons = [];
+    if (effOpacity < CFG.minModalOpacity) {
+      reasons.push(`opacity=${effOpacity.toFixed(2)}<${CFG.minModalOpacity}`);
+    }
+    if (surfBgAlpha < CFG.minModalBgAlpha) {
+      reasons.push(`bgAlpha=${surfBgAlpha.toFixed(2)}<${CFG.minModalBgAlpha}`);
+    }
+    if (!hasBackdrop) {
+      reasons.push('missing_obscuring_backdrop');
+    }
+
+    const modalInfo = {
+      el: labelOf(surface),
+      opacity: Number(effOpacity.toFixed(2)),
+      bgAlpha: Number(surfBgAlpha.toFixed(2)),
+      hasBackdrop,
+      isModal,
+    };
+    modalChecked.push(modalInfo);
+    if (reasons.length > 0) {
+      modalIssues.push({ ...modalInfo, reasons });
+    }
+
+    // Check APCA contrast on visible text nodes inside active modal/drawer surface
+    for (const el of surface.querySelectorAll('h1,h2,h3,h4,p,span,button,a,label,td,th,div,li,kbd')) {
+      const directText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 1);
+      if (!directText) continue;
+      if (el.getAttribute('aria-hidden') === 'true' || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none' || r.bottom < 0 || r.top > vh) continue;
+      if (isVisuallyHidden(el, s, r) || !visibleClipRect(el, r)) continue;
+      const fgRaw = parseRGB(s.color);
+      if (!fgRaw) continue;
+      const bg = effectiveBg(el);
+      const fg = compositeOver([fgRaw[0], fgRaw[1], fgRaw[2], fgRaw[3] * effectiveCssOpacity(el)], bg);
+      const lc = apcaLc(fg, bg);
+      const fs = parseFloat(s.fontSize) || 14;
+      const minLc = fs >= 18 ? CFG.minModalApcaLargeLc : CFG.minModalApcaBodyLc;
+      if (lc < minLc) {
+        modalLowApca.push({ modal: labelOf(surface), el: labelOf(el), fs: Math.round(fs), lc: Math.round(lc), minLc });
+      }
     }
   }
 
@@ -296,6 +689,15 @@ __EMOJI_SCANNER_BLOCK__
     lowApcaSample: lowApca.slice(0, 6),
     clippedCount: clipped.length,
     clippedSample: clipped.slice(0, 4),
+    verticalClippedCount: verticalClipped.length,
+    verticalClippedSample: verticalClipped.slice(0, 6),
+    flexShrinkCount: flexShrinkCollapsed.length,
+    flexShrinkSample: flexShrinkCollapsed.slice(0, 6),
+    modalCount: modalChecked.length,
+    modalIssueCount: modalIssues.length,
+    modalIssueSample: modalIssues.slice(0, 6),
+    modalLowApcaCount: modalLowApca.length,
+    modalLowApcaSample: modalLowApca.slice(0, 6),
     emojiCount: emojiRes.emojiCount,
     emojiSample: emojiRes.emojiSample,
   };
@@ -319,6 +721,9 @@ class Tier1DomPlugin:
         hard_fail = False
         warn = False
 
+        if m.get("stateActionError"):
+            hard_fail = True
+            findings.append(f"Interactive state action failed: {m['stateActionError']}")
         if m.get("docOverflowX", 0) > 0:
             hard_fail = True
             findings.append(f"Horizontal document overflow: +{m['docOverflowX']}px")
@@ -328,6 +733,42 @@ class Tier1DomPlugin:
         if m.get("clippedCount", 0) > 0:
             hard_fail = True
             findings.append(f"{m['clippedCount']} silent clipped text node(s)")
+        if m.get("verticalClippedCount", 0) > 0:
+            hard_fail = True
+            preview = [
+                f"{item.get('el', '?')}({item.get('scrollH', '?')}>{item.get('clientH', '?')}px,{item.get('overflowY', '?')})"
+                for item in (m.get("verticalClippedSample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            detail = f": {', '.join(preview)}" if preview else ""
+            findings.append(f"{m['verticalClippedCount']} vertically clipped element(s){detail}")
+        if m.get("flexShrinkCount", 0) > 0:
+            hard_fail = True
+            preview = [
+                f"{item.get('el', '?')}({item.get('scrollH', '?')}>{item.get('clientH', '?')}px,shrink={item.get('flexShrink', '?')})"
+                for item in (m.get("flexShrinkSample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            detail = f": {', '.join(preview)}" if preview else ""
+            findings.append(f"{m['flexShrinkCount']} flex-shrink collapsed element(s){detail}")
+        if m.get("modalIssueCount", 0) > 0:
+            hard_fail = True
+            preview = [
+                f"{item.get('el', '?')}[{','.join(item.get('reasons') or [])}]"
+                for item in (m.get("modalIssueSample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            detail = f": {', '.join(preview)}" if preview else ""
+            findings.append(f"{m['modalIssueCount']} modal/drawer surface/backdrop bleed-through issue(s){detail}")
+        if m.get("modalLowApcaCount", 0) > 0:
+            hard_fail = True
+            preview = [
+                f"{item.get('el', '?')}(Lc={item.get('lc', '?')}<{item.get('minLc', '?')})"
+                for item in (m.get("modalLowApcaSample") or [])[:3]
+                if isinstance(item, dict)
+            ]
+            detail = f": {', '.join(preview)}" if preview else ""
+            findings.append(f"{m['modalLowApcaCount']} low-APCA text node(s) inside active modal/drawer{detail}")
         if m.get("consoleErrorCount", 0) > ctx.config.max_console_errors:
             hard_fail = True
             err_preview = [

@@ -11,7 +11,14 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from PIL import Image
 
-from ui_gate.capture import _apply_auth_query, parse_viewports
+from ui_gate.capture import (
+    StateSweepConfig,
+    _apply_auth_query,
+    load_states_file,
+    parse_key_chord,
+    parse_viewports,
+    redact_url,
+)
 from ui_gate.config import GateConfig
 from ui_gate.core import GateContext, ScreenSample, TierRegistry, TierResult, aggregate_verdict, run_pipeline
 from ui_gate.tiers.tier1_dom import Tier1DomPlugin, apca_lc
@@ -414,6 +421,296 @@ class TestUiGate(unittest.TestCase):
                 self.assertIn("synthetic-console-boom", joined)
                 res = Tier1DomPlugin().run(samples[0], GateContext(config=cfg))
                 self.assertEqual(res.verdict, "FAIL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tier1_dom_verdicts_vertical_clip_flex_shrink_and_modal(self):
+        with TemporaryDirectory() as td:
+            p = _make_png(Path(td) / "s.png")
+            ctx = GateContext(config=GateConfig())
+            plug = Tier1DomPlugin()
+            base = {
+                "docOverflowX": 0,
+                "overlapCount": 0,
+                "clippedCount": 0,
+                "verticalClippedCount": 0,
+                "flexShrinkCount": 0,
+                "modalIssueCount": 0,
+                "modalLowApcaCount": 0,
+                "sub24Count": 0,
+                "lowApcaCount": 0,
+                "emojiCount": 0,
+                "consoleErrorCount": 0,
+            }
+
+            s_vclip = ScreenSample(
+                "vclip", "vclip", (390, 844), p, p,
+                {**base, "verticalClippedCount": 1, "verticalClippedSample": [{"el": "div.card", "scrollH": 64, "clientH": 28, "overflowY": "hidden"}]},
+            )
+            r_vclip = plug.run(s_vclip, ctx)
+            self.assertEqual(r_vclip.verdict, "FAIL")
+            self.assertTrue(any("vertically clipped" in f for f in r_vclip.findings))
+
+            s_flex = ScreenSample(
+                "flex", "flex", (390, 844), p, p,
+                {**base, "flexShrinkCount": 2, "flexShrinkSample": [{"el": "button.row", "scrollH": 52, "clientH": 22, "flexShrink": 1}]},
+            )
+            r_flex = plug.run(s_flex, ctx)
+            self.assertEqual(r_flex.verdict, "FAIL")
+            self.assertTrue(any("flex-shrink collapsed" in f for f in r_flex.findings))
+
+            s_modal = ScreenSample(
+                "modal", "modal", (390, 844), p, p,
+                {**base, "modalIssueCount": 1, "modalIssueSample": [{"el": "div.drawer", "reasons": ["bgAlpha=0.55<0.88", "missing_obscuring_backdrop"]}]},
+            )
+            r_modal = plug.run(s_modal, ctx)
+            self.assertEqual(r_modal.verdict, "FAIL")
+            self.assertTrue(any("bleed-through" in f for f in r_modal.findings))
+
+            s_modal_apca = ScreenSample(
+                "mapca", "mapca", (390, 844), p, p,
+                {**base, "modalLowApcaCount": 1, "modalLowApcaSample": [{"el": "p.hint", "lc": 18, "minLc": 45}]},
+            )
+            r_mapca = plug.run(s_modal_apca, ctx)
+            self.assertEqual(r_mapca.verdict, "FAIL")
+            self.assertTrue(any("low-APCA" in f for f in r_mapca.findings))
+
+            s_act_err = ScreenSample("aerr", "aerr", (390, 844), p, p, {**base, "stateActionError": "Timed out waiting for #drawer"})
+            r_aerr = plug.run(s_act_err, ctx)
+            self.assertEqual(r_aerr.verdict, "FAIL")
+            self.assertTrue(any("Interactive state action failed" in f for f in r_aerr.findings))
+
+    def test_states_file_config_parsing_and_url_redaction(self):
+        self.assertEqual(redact_url("http://127.0.0.1:8080/app?token=secret123&view=main"), "http://127.0.0.1:8080/app?token=REDACTED&view=main")
+        mods, key, code, vk, _ = parse_key_chord("Control+k")
+        self.assertEqual((mods, key, code, vk), (2, "k", "KeyK", ord("K")))
+
+        with TemporaryDirectory() as td:
+            p = Path(td) / "states.json"
+            p.write_text(
+                json.dumps({
+                    "include_default": True,
+                    "states": [
+                        {
+                            "name": "Quick Drawer",
+                            "hotkey": "Control+k",
+                            "wait_for": "#drawer:not(.hidden)",
+                            "close_key": "Escape",
+                        },
+                        {
+                            "name": "settings-tab",
+                            "actions": [
+                                {"action": "click", "selector": "#tab-settings"},
+                                {"action": "wait_for", "selector": "#panel-settings.active", "timeout_ms": 1500},
+                            ],
+                            "optional": True,
+                            "viewports": ["1280x800"],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            sweep = load_states_file(p)
+            self.assertTrue(sweep.include_default)
+            self.assertEqual(len(sweep.states), 2)
+            self.assertEqual(sweep.states[0].name, "quick-drawer")
+            self.assertEqual([a.action for a in sweep.states[0].actions], ["hotkey", "wait_for"])
+            self.assertEqual(sweep.states[0].close_key, "Escape")
+            self.assertTrue(sweep.states[1].optional)
+            self.assertEqual(sweep.states[1].viewports, ("1280x800",))
+
+        from ui_gate.cli import build_parser
+        ns = build_parser().parse_args(["run", "http://127.0.0.1:8080/", "--states-file", "states.json"])
+        self.assertEqual(ns.states_file, "states.json")
+
+    def test_live_chromium_vertical_clip_ellipsis_flex_shrink_modal_and_state_sweep(self):
+        import shutil
+        from ui_gate.capture import capture_screens
+
+        cfg = GateConfig()
+        if not shutil.which(cfg.chromium_bin):
+            self.skipTest("Chromium binary not installed")
+
+        pages = {
+            # 1. Vertical clipping TRUE POSITIVE vs intentional ellipsis & sr-only TRUE NEGATIVE
+            "/vclip-bad": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 16px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+                .clipped-box { width: 220px; height: 22px; overflow-y: hidden; background: #162033; padding: 4px; }
+            </style></head><body>
+                <div class="clipped-box">Line one is visible while line two and line three are silently cut off vertically.</div>
+            </body></html>""",
+            "/vclip-ellipsis-ok": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 16px; background: #0c1220; color: #eef4ff; font: 14px/1.4 sans-serif; }
+                .ellipsis-row { width: 160px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #162033; padding: 6px 8px; }
+                .clamp-row { width: 160px; font-size: 12px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; background: #162033; margin-top: 8px; }
+                .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+            </style></head><body>
+                <div class="ellipsis-row">This is a very long intentional single-line ellipsis string that truncates horizontally.</div>
+                <div class="clamp-row">Intentional CSS line-clamp preview line that wraps onto additional clamped lines cleanly.</div>
+                <span class="sr-only">Screen reader only hidden label with lots of text that must not false-trigger clipping</span>
+            </body></html>""",
+            # 2. Flex-shrink collapse TRUE POSITIVE vs flex-shrink: 0 TRUE NEGATIVE
+            "/flex-bad": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 16px; background: #0c1220; color: #eef4ff; font: 14px/1.35 sans-serif; }
+                .list { display: flex; flex-direction: column; height: 120px; width: 320px; overflow-y: auto; gap: 6px; background: #11192a; padding: 8px; }
+                .row { display: flex; flex-direction: column; flex-shrink: 1; min-height: 0; overflow: hidden; padding: 8px; background: #1a2438; border: 1px solid #2b3a55; }
+            </style></head><body><div class="list">"""
+            + "".join(f'<div class="row"><strong>Session Row {i}</strong><span>Subtitle line {i} that gets squished vertically</span></div>' for i in range(8))
+            + "</div></body></html>",
+            "/flex-ok": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 16px; background: #0c1220; color: #eef4ff; font: 14px/1.35 sans-serif; }
+                .list { display: flex; flex-direction: column; height: 120px; width: 320px; overflow-y: auto; gap: 6px; background: #11192a; padding: 8px; }
+                .row { display: flex; flex-direction: column; flex-shrink: 0; padding: 8px; background: #1a2438; border: 1px solid #2b3a55; }
+            </style></head><body><div class="list">"""
+            + "".join(f'<div class="row"><strong>Session Row {i}</strong><span>Subtitle line {i} stays intact</span></div>' for i in range(8))
+            + "</div></body></html>",
+            # 3. Modal bleed-through TRUE POSITIVE vs opaque modal + backdrop TRUE NEGATIVE
+            "/modal-bad": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 24px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+                .modal { position: fixed; top: 80px; left: 80px; width: 320px; padding: 16px; background: rgba(15, 22, 36, 0.55); opacity: 0.82; border-radius: 12px; }
+                .dim-text { color: #2b3445; font-size: 13px; }
+            </style></head><body>
+                <p>Underlying page content that bleeds right through translucent modals.</p>
+                <div class="modal" role="dialog" aria-modal="true">
+                    <h2>Translucent Modal</h2>
+                    <p class="dim-text">Unreadable low contrast text inside modal</p>
+                </div>
+            </body></html>""",
+            "/modal-ok": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 24px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+                .backdrop { position: fixed; inset: 0; background: rgba(4, 7, 14, 0.78); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; }
+                .sheet { width: 340px; padding: 18px; background: #0c1220; border: 1px solid #2b3a55; border-radius: 14px; color: #eef4ff; }
+                .sheet button { min-width: 48px; min-height: 44px; background: #1c2d4d; color: #eef4ff; border: 1px solid #4c6fa8; border-radius: 8px; }
+            </style></head><body>
+                <p>Underlying page content obscured by backdrop.</p>
+                <div class="backdrop" role="dialog" aria-modal="true">
+                    <div class="sheet">
+                        <h2>Opaque Modal</h2>
+                        <p>Clear high-contrast text on solid surface.</p>
+                        <button type="button">Confirm</button>
+                    </div>
+                </div>
+            </body></html>""",
+            # 4. Interactive state sweep (clean default -> Cmd/Ctrl+K broken drawer -> Esc -> clean tab)
+            "/sweep": """<!doctype html><html><head><style>
+                body { margin: 0; padding: 20px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
+                .hidden { display: none !important; }
+                button { min-width: 48px; min-height: 44px; padding: 8px 14px; background: #1a2438; color: #eef4ff; border: 1px solid #35476a; border-radius: 8px; }
+                .drawer { position: fixed; top: 60px; right: 20px; width: 300px; padding: 14px; background: rgba(16, 24, 40, 0.50); border-radius: 12px; }
+                .drawer-clip { height: 20px; overflow-y: hidden; }
+            </style></head><body>
+                <header><button id="tab-info" type="button">Info Tab</button></header>
+                <main id="main-view"><p>Healthy default landing view.</p></main>
+                <section id="info-view" class="hidden"><p>Healthy info tab view.</p></section>
+                <div id="quick-drawer" class="drawer hidden" role="dialog" aria-modal="true">
+                    <h2>Broken Quick Drawer</h2>
+                    <div class="drawer-clip">Line 1 visible<br>Line 2 vertically clipped<br>Line 3 gone</div>
+                </div>
+                <script>
+                    const drawer = document.getElementById('quick-drawer');
+                    document.addEventListener('keydown', (e) => {
+                        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+                            e.preventDefault();
+                            drawer.classList.remove('hidden');
+                        } else if (e.key === 'Escape') {
+                            drawer.classList.add('hidden');
+                        }
+                    });
+                    document.getElementById('tab-info').addEventListener('click', () => {
+                        document.getElementById('main-view').classList.add('hidden');
+                        document.getElementById('info-view').classList.remove('hidden');
+                    });
+                </script>
+            </body></html>""",
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = pages.get(self.path, "<!doctype html><html><body>404</body></html>").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        plug = Tier1DomPlugin()
+        ctx = GateContext(config=cfg)
+        try:
+            with TemporaryDirectory() as td:
+                root = Path(td)
+
+                # Vertical clip: bad fails, ellipsis+sr-only passes
+                s_bad = capture_screens(f"{base_url}/vclip-bad", root / "vb", cfg, [(640, 480, False)], settle_s=0.2)[0]
+                self.assertGreaterEqual(s_bad.dom_metrics.get("verticalClippedCount", 0), 1, s_bad.dom_metrics)
+                self.assertEqual(plug.run(s_bad, ctx).verdict, "FAIL")
+
+                s_ell = capture_screens(f"{base_url}/vclip-ellipsis-ok", root / "ve", cfg, [(640, 480, False)], settle_s=0.2)[0]
+                self.assertEqual(s_ell.dom_metrics.get("verticalClippedCount", 0), 0, s_ell.dom_metrics)
+                self.assertEqual(plug.run(s_ell, ctx).verdict, "PASS")
+
+                # Flex-shrink collapse: bad fails, flex-shrink:0 passes
+                s_fbad = capture_screens(f"{base_url}/flex-bad", root / "fb", cfg, [(640, 480, False)], settle_s=0.2)[0]
+                self.assertGreaterEqual(s_fbad.dom_metrics.get("flexShrinkCount", 0), 1, s_fbad.dom_metrics)
+                self.assertEqual(plug.run(s_fbad, ctx).verdict, "FAIL")
+
+                s_fok = capture_screens(f"{base_url}/flex-ok", root / "fo", cfg, [(640, 480, False)], settle_s=0.2)[0]
+                self.assertEqual(s_fok.dom_metrics.get("flexShrinkCount", 0), 0, s_fok.dom_metrics)
+                self.assertEqual(s_fok.dom_metrics.get("verticalClippedCount", 0), 0, s_fok.dom_metrics)
+                self.assertEqual(plug.run(s_fok, ctx).verdict, "PASS")
+
+                # Modal bleed-through: bad fails (opacity + bgAlpha + missing backdrop + modal APCA), opaque passes
+                s_mbad = capture_screens(f"{base_url}/modal-bad", root / "mb", cfg, [(640, 480, False)], settle_s=0.2)[0]
+                self.assertGreaterEqual(s_mbad.dom_metrics.get("modalIssueCount", 0), 1, s_mbad.dom_metrics)
+                self.assertGreaterEqual(s_mbad.dom_metrics.get("modalLowApcaCount", 0), 1, s_mbad.dom_metrics)
+                self.assertEqual(plug.run(s_mbad, ctx).verdict, "FAIL")
+
+                s_mok = capture_screens(f"{base_url}/modal-ok", root / "mo", cfg, [(640, 480, False)], settle_s=0.2)[0]
+                self.assertEqual(s_mok.dom_metrics.get("modalCount", 0), 1, s_mok.dom_metrics)
+                self.assertEqual(s_mok.dom_metrics.get("modalIssueCount", 0), 0, s_mok.dom_metrics)
+                self.assertEqual(s_mok.dom_metrics.get("modalLowApcaCount", 0), 0, s_mok.dom_metrics)
+                self.assertEqual(plug.run(s_mok, ctx).verdict, "PASS")
+
+                # Interactive state sweep + pipeline aggregation
+                sweep_cfg = StateSweepConfig.from_obj({
+                    "include_default": True,
+                    "states": [
+                        {
+                            "name": "broken-drawer",
+                            "hotkey": "Control+k",
+                            "wait_for": "#quick-drawer:not(.hidden)",
+                            "close_key": "Escape",
+                            "settle_ms": 100,
+                        },
+                        {
+                            "name": "info-tab",
+                            "click": "#tab-info",
+                            "wait_for": "#info-view:not(.hidden)",
+                            "settle_ms": 100,
+                        },
+                    ],
+                })
+                sweep_samples = capture_screens(
+                    f"{base_url}/sweep",
+                    root / "sw",
+                    cfg,
+                    [(640, 480, False)],
+                    state_sweep=sweep_cfg,
+                    settle_s=0.2,
+                )
+                self.assertEqual(len(sweep_samples), 3)
+                reg = TierRegistry().register(plug)
+                rep = run_pipeline(sweep_samples, reg, ctx, target_url=f"{base_url}/sweep")
+                verdicts = [s.tier_results["tier1_dom"].verdict for s in rep.samples]
+                self.assertEqual(verdicts, ["PASS", "FAIL", "PASS"], [s.tier_results["tier1_dom"].findings for s in rep.samples])
+                self.assertEqual(rep.overall_verdict, "FAIL")
         finally:
             srv.shutdown()
             srv.server_close()

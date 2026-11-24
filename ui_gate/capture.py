@@ -1,21 +1,289 @@
-"""Headless Chromium CDP multi-viewport capture with optional CSS override and DOM probing."""
+"""Headless Chromium CDP multi-viewport capture with optional CSS override, DOM probing, and interactive state sweeps."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import re
 import socket
 import subprocess
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
 from .config import GateConfig
 from .core import ScreenSample
 from .tiers.tier1_dom import build_tier1_dom_probe_js
+
+_KEY_SPECS: dict[str, tuple[str, int, str]] = {
+    "Enter": ("Enter", 13, "\r"),
+    "Tab": ("Tab", 9, "\t"),
+    "Escape": ("Escape", 27, ""),
+    "Backspace": ("Backspace", 8, ""),
+    "Delete": ("Delete", 46, ""),
+    "Space": ("Space", 32, " "),
+    "ArrowUp": ("ArrowUp", 38, ""),
+    "ArrowDown": ("ArrowDown", 40, ""),
+    "ArrowLeft": ("ArrowLeft", 37, ""),
+    "ArrowRight": ("ArrowRight", 39, ""),
+    "Home": ("Home", 36, ""),
+    "End": ("End", 35, ""),
+    "PageUp": ("PageUp", 33, ""),
+    "PageDown": ("PageDown", 34, ""),
+}
+
+_MODIFIER_FLAGS: dict[str, int] = {
+    "alt": 1,
+    "control": 2,
+    "ctrl": 2,
+    "meta": 4,
+    "cmd": 4,
+    "shift": 8,
+}
+
+_SENSITIVE_PARAM_EXACT: frozenset[str] = frozenset({
+    "token", "key", "apikey", "api_key", "secret", "password", "passwd", "pwd",
+    "auth", "authorization", "access_token", "refresh_token", "id_token",
+    "session", "session_id", "sid", "sig", "signature", "jwt", "bearer",
+    "credential", "credentials", "cookie", "code",
+})
+
+_SENSITIVE_PARAM_SUFFIXES: tuple[str, ...] = (
+    "_token", "_key", "_secret", "_password", "_passwd", "_auth", "_sig", "_signature", "_jwt",
+)
+
+_SENSITIVE_TEXT_RE = re.compile(
+    r"([?&#](?:[A-Za-z0-9._-]*(?:token|key|secret|pass(?:wd|word)?|auth|jwt|sig(?:nature)?|bearer|session|cookie)[A-Za-z0-9._-]*)=)([^&#\s\"'<>]+)",
+    re.IGNORECASE,
+)
+
+VALID_STATE_ACTIONS: frozenset[str] = frozenset({
+    "click",
+    "hotkey",
+    "press",
+    "wait_for",
+    "sleep",
+    "scroll_to",
+    "eval",
+})
+
+
+def _is_sensitive_param(name: str) -> bool:
+    low = name.strip().lower()
+    if low in _SENSITIVE_PARAM_EXACT:
+        return True
+    return any(low.endswith(sfx) for sfx in _SENSITIVE_PARAM_SUFFIXES)
+
+
+def redact_url(url: str) -> str:
+    """Redact sensitive query/fragment parameters and userinfo credentials from a URL."""
+    if not url:
+        return url
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        return _SENSITIVE_TEXT_RE.sub(r"\1REDACTED", url)
+
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            netloc = f"{user}:REDACTED@{hostport}"
+        else:
+            netloc = f"REDACTED@{hostport}"
+
+    def _redact_kv(raw: str) -> str:
+        if not raw or "=" not in raw:
+            return raw
+        pairs = urllib.parse.parse_qsl(raw, keep_blank_values=True)
+        if not pairs:
+            return raw
+        return urllib.parse.urlencode(
+            [(k, "REDACTED" if _is_sensitive_param(k) else v) for k, v in pairs],
+            safe=":/",
+        )
+
+    query = _redact_kv(parts.query)
+    fragment = _redact_kv(parts.fragment) if "=" in parts.fragment else parts.fragment
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def parse_key_chord(key_spec: str) -> tuple[int, str, str, int, str]:
+    """Parse 'Escape' or 'Control+k' -> (modifiers, key, code, vk, text)."""
+    parts = [p.strip() for p in key_spec.split("+") if p.strip()]
+    modifiers = 0
+    for mod in parts[:-1]:
+        modifiers |= _MODIFIER_FLAGS.get(mod.lower(), 0)
+    main_key = parts[-1] if parts else key_spec
+
+    if main_key in _KEY_SPECS:
+        code, vk, txt = _KEY_SPECS[main_key]
+        return modifiers, main_key, code, vk, txt
+
+    if len(main_key) == 1:
+        ch = main_key
+        vk = ord(ch.upper())
+        code = f"Key{ch.upper()}" if ch.isalpha() else (f"Digit{ch}" if ch.isdigit() else "")
+        txt = "" if (modifiers & (2 | 4)) else ch
+        return modifiers, ch, code, vk, txt
+
+    return modifiers, main_key, main_key, 0, ""
+
+
+def _slugify(text: str, fallback: str = "state") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").strip().lower()).strip("-")
+    return cleaned[:40] or fallback
+
+
+@dataclass(frozen=True)
+class StateAction:
+    """One declarative UI interaction step inside a StateSpec."""
+
+    action: str
+    selector: str = ""
+    key: str = ""
+    expr: str = ""
+    ms: int = 200
+    timeout_ms: int = 2500
+    visible: bool = True
+
+    def __post_init__(self) -> None:
+        norm = self.action.strip().lower()
+        object.__setattr__(self, "action", norm)
+        if norm not in VALID_STATE_ACTIONS:
+            raise ValueError(f"Unknown state action {norm!r}; valid: {sorted(VALID_STATE_ACTIONS)}")
+        if norm in ("click", "scroll_to") and not self.selector:
+            raise ValueError(f"State action {norm!r} requires non-empty 'selector'")
+        if norm in ("hotkey", "press") and not self.key:
+            raise ValueError(f"State action {norm!r} requires non-empty 'key'")
+        if norm == "wait_for" and not self.selector and not self.expr:
+            raise ValueError("State action 'wait_for' requires 'selector' or 'expr'")
+        if norm == "eval" and not self.expr:
+            raise ValueError("State action 'eval' requires non-empty 'expr'")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StateAction":
+        if not isinstance(data, dict):
+            raise ValueError("State action must be a JSON object")
+        return cls(
+            action=str(data.get("action", "")),
+            selector=str(data.get("selector", "")),
+            key=str(data.get("key", "")),
+            expr=str(data.get("expr", "")),
+            ms=int(data.get("ms", 200)),
+            timeout_ms=int(data.get("timeout_ms", 2500)),
+            visible=bool(data.get("visible", True)),
+        )
+
+
+@dataclass(frozen=True)
+class StateSpec:
+    """Declarative interactive UI state (modal, drawer, tab, popover) to capture and audit."""
+
+    name: str
+    label: str = ""
+    actions: tuple[StateAction, ...] = ()
+    settle_ms: int = 300
+    close_key: str = ""
+    close_click: str = ""
+    close_actions: tuple[StateAction, ...] = ()
+    optional: bool = False
+    viewports: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], index: int = 1) -> "StateSpec":
+        if not isinstance(data, dict):
+            raise ValueError("State spec must be a JSON object")
+        raw_name = str(data.get("name") or data.get("slug") or f"state-{index}").strip()
+        name = _slugify(raw_name, fallback=f"state-{index}")
+        label = str(data.get("label") or raw_name or name).strip()
+
+        actions: list[StateAction] = []
+        raw_actions = data.get("actions")
+        if isinstance(raw_actions, list):
+            for item in raw_actions:
+                actions.append(StateAction.from_dict(item))
+        else:
+            if data.get("click"):
+                actions.append(StateAction(action="click", selector=str(data["click"])))
+            if data.get("hotkey"):
+                actions.append(StateAction(action="hotkey", key=str(data["hotkey"]), selector=str(data.get("focus", ""))))
+            if data.get("press"):
+                actions.append(StateAction(action="press", key=str(data["press"]), selector=str(data.get("focus", ""))))
+            if data.get("scroll_to"):
+                actions.append(StateAction(action="scroll_to", selector=str(data["scroll_to"])))
+            if data.get("eval"):
+                actions.append(StateAction(action="eval", expr=str(data["eval"])))
+            if data.get("wait_for") or data.get("wait_for_expr"):
+                actions.append(
+                    StateAction(
+                        action="wait_for",
+                        selector=str(data.get("wait_for", "")),
+                        expr=str(data.get("wait_for_expr", "")),
+                        timeout_ms=int(data.get("wait_timeout_ms", 2500)),
+                        visible=bool(data.get("wait_visible", True)),
+                    )
+                )
+
+        close_actions: list[StateAction] = []
+        if isinstance(data.get("close_actions"), list):
+            for item in data["close_actions"]:
+                close_actions.append(StateAction.from_dict(item))
+
+        vps_raw = data.get("viewports") or []
+        vps = tuple(str(v).strip().lower() for v in vps_raw if str(v).strip())
+
+        return cls(
+            name=name,
+            label=label,
+            actions=tuple(actions),
+            settle_ms=int(data.get("settle_ms", 300)),
+            close_key=str(data.get("close_key", "")).strip(),
+            close_click=str(data.get("close_click", "")).strip(),
+            close_actions=tuple(close_actions),
+            optional=bool(data.get("optional", False)),
+            viewports=vps,
+        )
+
+
+@dataclass(frozen=True)
+class StateSweepConfig:
+    """Ordered collection of interactive states to sweep per viewport."""
+
+    states: tuple[StateSpec, ...] = ()
+    include_default: bool = True
+    default_label: str = "default"
+
+    @classmethod
+    def from_obj(cls, data: Any) -> "StateSweepConfig":
+        if isinstance(data, list):
+            raw_states = data
+            include_default = True
+            default_label = "default"
+        elif isinstance(data, dict):
+            raw_states = data.get("states")
+            if not isinstance(raw_states, list):
+                raise ValueError("States config object must contain a 'states' list")
+            include_default = bool(data.get("include_default", True))
+            default_label = str(data.get("default_label", "default")).strip() or "default"
+        else:
+            raise ValueError("States config must be a JSON list or an object with a 'states' list")
+
+        specs = tuple(StateSpec.from_dict(item, index=i) for i, item in enumerate(raw_states, start=1))
+        return cls(states=specs, include_default=include_default, default_label=default_label)
+
+
+def load_states_file(path: str | Path) -> StateSweepConfig:
+    """Load and validate a generic interactive state-sweep JSON configuration."""
+    p = Path(path)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    return StateSweepConfig.from_obj(raw)
 
 
 def _free_port() -> int:
@@ -43,12 +311,28 @@ def _apply_auth_query(url: str, param: str, token: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(qs), parts.fragment))
 
 
+def _build_probe_for_cfg(cfg: GateConfig) -> str:
+    return build_tier1_dom_probe_js(
+        cfg.emoji_ignore_selector,
+        min_apca_body_lc=cfg.min_apca_body_lc,
+        min_apca_large_lc=cfg.min_apca_large_lc,
+        min_modal_apca_body_lc=cfg.min_modal_apca_body_lc,
+        min_modal_apca_large_lc=cfg.min_modal_apca_large_lc,
+        min_modal_opacity=cfg.min_modal_opacity,
+        min_modal_bg_alpha=cfg.min_modal_bg_alpha,
+        min_modal_backdrop_alpha=cfg.min_modal_backdrop_alpha,
+        vertical_clip_tolerance_px=cfg.vertical_clip_tolerance_px,
+        max_overlap_area_px=cfg.max_overlap_area_px,
+    )
+
+
 async def _capture_async(
     url: str,
     out_dir: Path,
     cfg: GateConfig,
     viewports: list[tuple[int, int, bool]],
     click_selectors: list[tuple[str, str]],
+    state_sweep: StateSweepConfig | None,
     override_css: Path | None,
     override_pattern: str,
     settle_s: float,
@@ -58,6 +342,7 @@ async def _capture_async(
     out_dir.mkdir(parents=True, exist_ok=True)
     css_b64 = base64.b64encode(override_css.read_bytes()).decode("ascii") if override_css else None
     nav_url = _apply_auth_query(url, cfg.auth_query_param, cfg.auth_token)
+    probe_js = _build_probe_for_cfg(cfg)
 
     port = _free_port()
     first_w, first_h, _ = viewports[0]
@@ -108,7 +393,7 @@ async def _capture_async(
                         if val is not None:
                             parts.append(str(val))
                     text = " ".join(parts).strip()[:300] or "console.error"
-                    if len(console_errors) < 16:
+                    if len(console_errors) < 64:
                         console_errors.append({"source": "console", "text": text})
             elif method == "Runtime.exceptionThrown":
                 details = params.get("exceptionDetails") or {}
@@ -119,7 +404,7 @@ async def _capture_async(
                     or details.get("text")
                     or "Uncaught exception"
                 ).strip()[:300]
-                if len(console_errors) < 16:
+                if len(console_errors) < 64:
                     console_errors.append({"source": "exception", "text": text})
 
         async with websockets.connect(ws_url, max_size=50 * 1024 * 1024) as ws:
@@ -167,7 +452,7 @@ async def _capture_async(
                         return msg.get("result", {})
 
             async def drain(duration_s: float) -> None:
-                deadline = time.perf_counter() + duration_s
+                deadline = time.perf_counter() + max(0.0, duration_s)
                 while time.perf_counter() < deadline:
                     rem = max(0.02, min(0.15, deadline - time.perf_counter()))
                     try:
@@ -178,6 +463,188 @@ async def _capture_async(
                             record_cdp_event(msg)
                     except asyncio.TimeoutError:
                         pass
+
+            async def eval_js(expr: str, await_promise: bool = False) -> Any:
+                res = await send(
+                    "Runtime.evaluate",
+                    {"expression": expr, "returnByValue": True, "awaitPromise": await_promise},
+                )
+                if "exceptionDetails" in res:
+                    exc = res["exceptionDetails"]
+                    desc = (exc.get("exception") or {}).get("description") or exc.get("text") or "JS evaluation error"
+                    raise RuntimeError(str(desc))
+                return (res.get("result") or {}).get("value")
+
+            async def wait_paint() -> None:
+                await eval_js(
+                    "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
+                    await_promise=True,
+                )
+
+            async def dispatch_key(key_spec: str, focus_selector: str = "") -> None:
+                if focus_selector:
+                    await eval_js(f"document.querySelector({json.dumps(focus_selector)})?.focus()")
+                modifiers, key_val, code, vk, txt = parse_key_chord(key_spec)
+                down_params: dict[str, Any] = {
+                    "type": "rawKeyDown",
+                    "modifiers": modifiers,
+                    "key": key_val,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                }
+                if txt:
+                    down_params["text"] = txt
+                    down_params["unmodifiedText"] = txt
+                await send("Input.dispatchKeyEvent", down_params)
+                if txt and key_val in ("Enter", "Space", "Tab"):
+                    await send("Input.dispatchKeyEvent", {"type": "char", "modifiers": modifiers, "text": txt})
+                await send(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "modifiers": modifiers,
+                        "key": key_val,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                    },
+                )
+
+            async def run_state_action(act: StateAction) -> bool:
+                """Execute one declarative StateAction. Returns False if a target was missing/falsy."""
+                if act.action == "click":
+                    sel_js = json.dumps(act.selector)
+                    loc = await eval_js(
+                        f"""(() => {{
+                            const el = document.querySelector({sel_js});
+                            if (!el) return {{found: false}};
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden') return {{found: true, visible: false}};
+                            el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}});
+                            const r = el.getBoundingClientRect();
+                            return {{
+                                found: true,
+                                visible: r.width > 0 && r.height > 0,
+                                x: r.left + r.width / 2,
+                                y: r.top + r.height / 2
+                            }};
+                        }})()"""
+                    )
+                    if not loc or not loc.get("found"):
+                        raise LookupError(f"Element not found for click: {act.selector}")
+                    if loc.get("visible"):
+                        cx, cy = float(loc["x"]), float(loc["y"])
+                        await send(
+                            "Input.dispatchMouseEvent",
+                            {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+                        )
+                        await send(
+                            "Input.dispatchMouseEvent",
+                            {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+                        )
+                    else:
+                        raise LookupError(f"Element not visible for click: {act.selector}")
+                    await wait_paint()
+                    return True
+
+                if act.action in ("hotkey", "press"):
+                    await dispatch_key(act.key, focus_selector=act.selector)
+                    await wait_paint()
+                    return True
+
+                if act.action == "scroll_to":
+                    sel_js = json.dumps(act.selector)
+                    found = await eval_js(
+                        f"""(() => {{
+                            const el = document.querySelector({sel_js});
+                            if (!el) return false;
+                            el.scrollIntoView({{block: 'start', inline: 'nearest', behavior: 'instant'}});
+                            return true;
+                        }})()"""
+                    )
+                    if not found:
+                        raise LookupError(f"Element not found for scroll_to: {act.selector}")
+                    await wait_paint()
+                    return True
+
+                if act.action == "wait_for":
+                    deadline = time.perf_counter() + max(0.05, act.timeout_ms / 1000.0)
+                    while time.perf_counter() < deadline:
+                        if act.selector:
+                            sel_js = json.dumps(act.selector)
+                            check_vis = "true" if act.visible else "false"
+                            ok = await eval_js(
+                                f"""(() => {{
+                                    const el = document.querySelector({sel_js});
+                                    if (!el) return false;
+                                    if (!{check_vis}) return true;
+                                    const r = el.getBoundingClientRect();
+                                    const st = getComputedStyle(el);
+                                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                                }})()"""
+                            )
+                        else:
+                            ok = await eval_js(f"Boolean({act.expr})", await_promise=True)
+                        if ok:
+                            return True
+                        await drain(0.04)
+                    target = act.selector or act.expr
+                    raise TimeoutError(f"Timed out after {act.timeout_ms}ms waiting for {target}")
+
+                if act.action == "sleep":
+                    await drain(max(0, act.ms) / 1000.0)
+                    return True
+
+                if act.action == "eval":
+                    res = await eval_js(act.expr, await_promise=True)
+                    await wait_paint()
+                    return bool(res) if res is not None else True
+
+                return True
+
+            async def capture_one(
+                idx_num: int,
+                tab_slug: str,
+                label: str,
+                vw: int,
+                vh: int,
+                err_slice_start: int = 0,
+                state_name: str = "",
+                action_error: str = "",
+            ) -> ScreenSample:
+                slug = f"{idx_num:02d}-{tab_slug}-{vw}x{vh}"
+                ev = await send(
+                    "Runtime.evaluate",
+                    {"expression": probe_js, "returnByValue": True},
+                )
+                dom_metrics = ev.get("result", {}).get("value", {}) or {}
+                relevant_errs = console_errors[err_slice_start:]
+                dom_metrics["consoleErrorCount"] = len(relevant_errs)
+                dom_metrics["consoleErrors"] = list(relevant_errs[:10])
+                if state_name:
+                    dom_metrics["stateName"] = state_name
+                if action_error:
+                    dom_metrics["stateActionError"] = action_error
+                shot = await send("Page.captureScreenshot", {"format": "png"})
+                raw_path = out_dir / f"{slug}.png"
+                raw_path.write_bytes(base64.b64decode(shot["data"]))
+
+                with Image.open(raw_path) as im:
+                    rgb = im.convert("RGB")
+                    if cfg.max_image_dim > 0 and max(rgb.size) > cfg.max_image_dim:
+                        rgb.thumbnail((cfg.max_image_dim, cfg.max_image_dim), Image.Resampling.LANCZOS)
+                    norm_path = out_dir / f"{slug}_norm.png"
+                    rgb.save(norm_path, format="PNG", compress_level=1)
+
+                return ScreenSample(
+                    slug=slug,
+                    label=label,
+                    viewport=(vw, vh),
+                    raw_path=raw_path,
+                    norm_path=norm_path,
+                    dom_metrics=dom_metrics,
+                )
 
             await send("Page.enable")
             await send("Runtime.enable")
@@ -196,47 +663,98 @@ async def _capture_async(
             await drain(settle_s)
 
             samples: list[ScreenSample] = []
-            views = click_selectors or [("default", "")]
             idx = 0
             for vw, vh, is_mobile in viewports:
+                vp_key = f"{vw}x{vh}"
                 await send("Emulation.setDeviceMetricsOverride", {
                     "width": vw, "height": vh, "deviceScaleFactor": 2 if is_mobile else 1, "mobile": is_mobile,
                 })
                 await drain(0.35)
-                for tab_slug, selector in views:
-                    if selector:
-                        sel_js = json.dumps(selector)
-                        await send("Runtime.evaluate", {"expression": f"document.querySelector({sel_js})?.click()"})
-                        await drain(0.6)
-                    idx += 1
-                    slug = f"{idx:02d}-{tab_slug}-{vw}x{vh}"
-                    label = f"{tab_slug} ({vw}x{vh})"
-                    ev = await send(
-                        "Runtime.evaluate",
-                        {"expression": build_tier1_dom_probe_js(cfg.emoji_ignore_selector), "returnByValue": True},
-                    )
-                    dom_metrics = ev.get("result", {}).get("value", {}) or {}
-                    dom_metrics["consoleErrorCount"] = len(console_errors)
-                    dom_metrics["consoleErrors"] = list(console_errors[:10])
-                    shot = await send("Page.captureScreenshot", {"format": "png"})
-                    raw_path = out_dir / f"{slug}.png"
-                    raw_path.write_bytes(base64.b64decode(shot["data"]))
 
-                    with Image.open(raw_path) as im:
-                        rgb = im.convert("RGB")
-                        if cfg.max_image_dim > 0 and max(rgb.size) > cfg.max_image_dim:
-                            rgb.thumbnail((cfg.max_image_dim, cfg.max_image_dim), Image.Resampling.LANCZOS)
-                        norm_path = out_dir / f"{slug}_norm.png"
-                        rgb.save(norm_path, format="PNG", compress_level=1)
+                if state_sweep is not None:
+                    if state_sweep.include_default:
+                        idx += 1
+                        samples.append(
+                            await capture_one(
+                                idx,
+                                _slugify(state_sweep.default_label, "default"),
+                                f"{state_sweep.default_label} ({vp_key})",
+                                vw,
+                                vh,
+                                err_slice_start=0 if idx == 1 else len(console_errors),
+                                state_name=state_sweep.default_label,
+                            )
+                        )
+                    for st in state_sweep.states:
+                        if st.viewports and vp_key.lower() not in st.viewports:
+                            continue
+                        err_start = len(console_errors)
+                        skipped_optional = False
+                        action_error = ""
+                        try:
+                            for act in st.actions:
+                                ok = await run_state_action(act)
+                                if not ok and st.optional:
+                                    skipped_optional = True
+                                    break
+                        except Exception as exc:
+                            if st.optional:
+                                skipped_optional = True
+                            else:
+                                action_error = str(exc)
 
-                    samples.append(ScreenSample(
-                        slug=slug,
-                        label=label,
-                        viewport=(vw, vh),
-                        raw_path=raw_path,
-                        norm_path=norm_path,
-                        dom_metrics=dom_metrics,
-                    ))
+                        if not skipped_optional:
+                            if st.settle_ms > 0:
+                                await drain(st.settle_ms / 1000.0)
+                            await wait_paint()
+                            idx += 1
+                            samples.append(
+                                await capture_one(
+                                    idx,
+                                    st.name,
+                                    f"{st.label} ({vp_key})",
+                                    vw,
+                                    vh,
+                                    err_slice_start=err_start,
+                                    state_name=st.name,
+                                    action_error=action_error,
+                                )
+                            )
+
+                        # Best-effort teardown: close overlays via key/click first, then run any post-close restore actions
+                        try:
+                            if st.close_key:
+                                await dispatch_key(st.close_key)
+                                await drain(0.1)
+                            if st.close_click:
+                                await eval_js(f"document.querySelector({json.dumps(st.close_click)})?.click()")
+                                await drain(0.1)
+                            for c_act in st.close_actions:
+                                await run_state_action(c_act)
+                            if st.close_actions or st.close_key or st.close_click:
+                                await drain(0.15)
+                                await wait_paint()
+                        except Exception:
+                            pass
+                else:
+                    views = click_selectors or [("default", "")]
+                    for tab_slug, selector in views:
+                        if selector:
+                            sel_js = json.dumps(selector)
+                            await send("Runtime.evaluate", {"expression": f"document.querySelector({sel_js})?.click()"})
+                            await drain(0.6)
+                        idx += 1
+                        samples.append(
+                            await capture_one(
+                                idx,
+                                tab_slug,
+                                f"{tab_slug} ({vp_key})",
+                                vw,
+                                vh,
+                                err_slice_start=0,
+                                state_name=tab_slug,
+                            )
+                        )
             return samples
     finally:
         proc.terminate()
@@ -252,6 +770,7 @@ def capture_screens(
     cfg: GateConfig,
     viewports: list[tuple[int, int, bool]],
     click_selectors: list[tuple[str, str]] | None = None,
+    state_sweep: StateSweepConfig | None = None,
     override_css: Path | None = None,
     override_pattern: str = "*styles.css*",
     settle_s: float = 2.0,
@@ -263,6 +782,7 @@ def capture_screens(
             cfg=cfg,
             viewports=viewports,
             click_selectors=click_selectors or [],
+            state_sweep=state_sweep,
             override_css=override_css,
             override_pattern=override_pattern,
             settle_s=settle_s,

@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .capture import capture_screens, parse_viewports
+from .capture import capture_screens, load_states_file, parse_viewports, redact_url
 from .ci_templates import render_ci_template
 from .config import GateConfig
 from .core import GateContext, TierRegistry, run_pipeline
@@ -54,7 +54,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="ui-gate-"))
     viewports = parse_viewports(args.viewports)
     clicks = _parse_clicks(args.tabs)
+    state_sweep = load_states_file(args.states_file) if args.states_file else None
     override_css = Path(args.override_css) if args.override_css else None
+    display_url = redact_url(args.url)
 
     samples = capture_screens(
         url=args.url,
@@ -62,6 +64,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg=cfg,
         viewports=viewports,
         click_selectors=clicks,
+        state_sweep=state_sweep,
         override_css=override_css,
         override_pattern=args.override_pattern,
         settle_s=args.settle_s,
@@ -73,7 +76,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         media_root=Path(args.media_root) if args.media_root else None,
     )
     tiers = [t.strip() for t in args.tiers.split(",") if t.strip()] if args.tiers else None
-    report = run_pipeline(samples, reg, ctx, target_url=args.url, tiers=tiers)
+    report = run_pipeline(samples, reg, ctx, target_url=display_url, tiers=tiers)
     data = report.to_dict()
 
     if args.report_json:
@@ -82,7 +85,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2))
     else:
-        print(f"\nui-gate [{report.mode}] {args.url} -> {report.overall_verdict} ({report.elapsed_ms:.0f} ms)")
+        print(f"\nui-gate [{report.mode}] {display_url} -> {report.overall_verdict} ({report.elapsed_ms:.0f} ms)")
         for s in report.samples:
             parts = []
             for name, r in s.tier_results.items():
@@ -225,6 +228,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--mode", choices=["fast", "signoff"], default="fast", help="fast=Tiers 1-3 (+T4 on abstain/fail); signoff=always T4")
     r.add_argument("--viewports", default="390x844,1280x800", help="Comma-separated WxH viewports")
     r.add_argument("--tabs", default="", help="Comma-separated slug:css-selector clicks per viewport")
+    r.add_argument(
+        "--states-file",
+        "--states",
+        dest="states_file",
+        default="",
+        help="Path to declarative JSON interactive state-sweep config (modals/drawers/tabs)",
+    )
     r.add_argument("--tiers", default="", help="Comma-separated tier names to run (default: all registered)")
     r.add_argument("--override-css", default="", help="Local CSS file to inject over matching stylesheet via CDP Fetch")
     r.add_argument("--override-pattern", default="*styles.css*", help="URL glob pattern for --override-css")
