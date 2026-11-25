@@ -6,15 +6,17 @@ and report schema verification (zero external network or GPU required).
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import http.server
 import io
 import json
-import shutil
 import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from PIL import Image
 
@@ -31,6 +33,19 @@ from ui_gate.tiers import (
     Tier1DomPlugin,
     parse_runtime_rules,
 )
+from ui_gate.tiers.tier1_runtime import (
+    RUNTIME_INIT_INSTRUMENTATION_JS,
+    build_dom_churn_probe_js,
+    build_event_idempotency_probe_js,
+    build_scroll_stability_probe_js,
+    evaluate_runtime_invariants,
+    summarize_runtime_metrics,
+)
+
+try:
+    from _chromium_gate import require_chromium
+except ImportError:  # pragma: no cover - when invoked as tests.test_tier1_runtime
+    from tests._chromium_gate import require_chromium
 
 
 def _start_html_server(pages: dict[str, str]):
@@ -203,8 +218,7 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
 
     def test_live_cdp_scroll_stability_catches_all_four_regressions_and_passes_stable(self):
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-runtime-cdp")
 
         long_items = "".join(f"<p class='row'>Log entry line {i} with readable selectable content.</p>" for i in range(40))
         base_css = (
@@ -381,8 +395,7 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
 
     def test_live_cdp_dom_churn_catches_unchanged_innerhtml_and_passes_noop(self):
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-runtime-cdp")
 
         pages = {
             "/churn-bad": """<!doctype html><html><body style="background:#0c1220;color:#eef4ff;font:14px sans-serif">
@@ -456,8 +469,7 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
 
     def test_live_cdp_event_idempotency_paste_click_and_listener_leaks(self):
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-runtime-cdp")
 
         base_css = (
             "body{margin:0;padding:16px;background:#0c1220;color:#eef4ff;font:14px sans-serif;}"
@@ -630,8 +642,7 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
 
     def test_cli_run_runtime_checks_and_report_json_schema(self):
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-runtime-cdp")
 
         long_rows = "".join(f"<p style='margin:0 0 8px 0'>Row {i} stable telemetry line</p>" for i in range(30))
         pages = {
@@ -726,6 +737,396 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class _FakeUrlResp:
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeChromiumProc:
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout=None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+
+class _MockRuntimeCDPWebSocket:
+    """Deterministic fake CDP WebSocket for Chromium-free runtime invariant wiring tests."""
+
+    def __init__(self, *, dom_metrics: dict, probe_results: dict, raise_on_rule: str | None = None):
+        self.sent: list[dict] = []
+        self.init_scripts: list[str] = []
+        self.evals: list[tuple[str, bool]] = []
+        self._inbox: asyncio.Queue[str] = asyncio.Queue()
+        self._dom_metrics = dom_metrics
+        self._probe_results = probe_results
+        self._raise_on_rule = raise_on_rule
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (18, 28, 46)).save(buf, format="PNG")
+        self._png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def send(self, raw: str) -> None:
+        msg = json.loads(raw)
+        self.sent.append(msg)
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        rid = msg.get("id")
+
+        if method == "Page.addScriptToEvaluateOnNewDocument":
+            self.init_scripts.append(str(params.get("source", "")))
+            self._inbox.put_nowait(json.dumps({"id": rid, "result": {"identifier": str(len(self.init_scripts))}}))
+            return
+
+        if method == "Page.navigate":
+            self._inbox.put_nowait(json.dumps({"method": "Page.loadEventFired", "params": {}}))
+            self._inbox.put_nowait(json.dumps({"id": rid, "result": {"frameId": "main"}}))
+            return
+
+        if method == "Page.captureScreenshot":
+            self._inbox.put_nowait(json.dumps({"id": rid, "result": {"data": self._png_b64}}))
+            return
+
+        if method == "Runtime.evaluate":
+            expr = str(params.get("expression", ""))
+            await_promise = bool(params.get("awaitPromise", False))
+            self.evals.append((expr, await_promise))
+
+            for rule_id in ALL_RUNTIME_RULES:
+                if f"'{rule_id}'" in expr:
+                    if self._raise_on_rule == rule_id:
+                        self._inbox.put_nowait(
+                            json.dumps({
+                                "id": rid,
+                                "result": {
+                                    "result": {"type": "object"},
+                                    "exceptionDetails": {"text": f"Simulated {rule_id} failure"},
+                                },
+                            })
+                        )
+                        return
+                    val = self._probe_results.get(rule_id)
+                    self._inbox.put_nowait(json.dumps({"id": rid, "result": {"result": {"value": val}}}))
+                    return
+
+            if "docOverflowX" in expr:
+                val = dict(self._dom_metrics)
+            elif "slopFlagCount" in expr:
+                val = {"slopChecked": True, "slopFlagCount": 0, "slopFlags": [], "slopCounts": {}}
+            elif "clsTotal" in expr:
+                val = {"clsTotal": 0.0, "clsEntries": [], "fcpMs": 120.0, "loadEventMs": 220.0}
+            else:
+                val = True
+            self._inbox.put_nowait(json.dumps({"id": rid, "result": {"result": {"value": val}}}))
+            return
+
+        self._inbox.put_nowait(json.dumps({"id": rid, "result": {}}))
+
+    async def recv(self) -> str:
+        return await self._inbox.get()
+
+
+class TestTier1RuntimeUnitFallback(unittest.TestCase):
+    """Always-on Chromium-free fallback tests guarding Tier-1 runtime invariants."""
+
+    def test_runtime_probe_builders_embed_config_and_invariants(self):
+        cfg = RuntimeChecksConfig(
+            rules=ALL_RUNTIME_RULES,
+            scroll_tolerance_px=3.5,
+            scroll_target_px=240,
+            poll_ticks=3,
+            poll_tick_ms=175,
+            poll_trigger_expr="window.__refresh()",
+            poll_trigger_click="#refresh-btn",
+            dom_churn_ticks=2,
+            dom_churn_root="#app-root",
+            dom_churn_ignore_selector=".live-clock",
+            max_dom_churn=1,
+            paste_selector="#composer",
+            attachment_selector="#strip > .thumb",
+            paste_cleanup_expr="window.__clear()",
+            paste_settle_ms=140,
+            require_paste_handler=True,
+            click_selector="#ping-btn",
+            click_effect_expr="window.__pings",
+            click_settle_ms=55,
+            require_click_handler=True,
+        )
+
+        self.assertIn("__uiGateEventSpy", RUNTIME_INIT_INSTRUMENTATION_JS)
+        self.assertIn("addEventListener", RUNTIME_INIT_INSTRUMENTATION_JS)
+        self.assertTrue(RUNTIME_INIT_INSTRUMENTATION_JS.isascii())
+
+        churn_js = build_dom_churn_probe_js(cfg)
+        self.assertTrue(churn_js.startswith("(async () => {"))
+        self.assertIn(RULE_DOM_CHURN, churn_js)
+        self.assertIn("MutationObserver", churn_js)
+        self.assertIn('"rootSelector": "#app-root"', churn_js)
+        self.assertIn('"ignoreSelector": ".live-clock"', churn_js)
+        self.assertIn('"maxChurn": 1', churn_js)
+        self.assertIn('"ticks": 2', churn_js)
+        self.assertTrue(churn_js.isascii())
+
+        scroll_js = build_scroll_stability_probe_js(cfg)
+        self.assertTrue(scroll_js.startswith("(async () => {"))
+        self.assertIn(RULE_SCROLL_STABILITY, scroll_js)
+        self.assertIn('"tolerancePx": 3.5', scroll_js)
+        self.assertIn('"targetPx": 240', scroll_js)
+        self.assertIn('"pollTicks": 3', scroll_js)
+        self.assertIn('"triggerExpr": "window.__refresh()"', scroll_js)
+        self.assertIn('"triggerClick": "#refresh-btn"', scroll_js)
+        self.assertIn("getSelection", scroll_js)
+        self.assertIn("selectionStart", scroll_js)
+        self.assertTrue(scroll_js.isascii())
+
+        idemp_js = build_event_idempotency_probe_js(cfg)
+        self.assertTrue(idemp_js.startswith("(async () => {"))
+        self.assertIn(RULE_EVENT_IDEMPOTENCY, idemp_js)
+        self.assertIn('"pasteSelector": "#composer"', idemp_js)
+        self.assertIn('"attachmentSelector": "#strip > .thumb"', idemp_js)
+        self.assertIn('"requirePasteHandler": true', idemp_js)
+        self.assertIn('"clickSelector": "#ping-btn"', idemp_js)
+        self.assertIn('"clickEffectExpr": "window.__pings"', idemp_js)
+        self.assertIn('"requireClickHandler": true', idemp_js)
+        self.assertIn("DataTransfer", idemp_js)
+        self.assertTrue(idemp_js.isascii())
+
+    def test_summarize_and_evaluate_runtime_invariants_all_branches(self):
+        # Empty input -> all SKIP
+        empty_summary = summarize_runtime_metrics({})
+        self.assertEqual(
+            empty_summary["runtimeRules"],
+            {
+                RULE_SCROLL_STABILITY: "SKIP",
+                RULE_DOM_CHURN: "SKIP",
+                RULE_EVENT_IDEMPOTENCY: "SKIP",
+            },
+        )
+        fail_empty, findings_empty, verdicts_empty = evaluate_runtime_invariants({})
+        self.assertFalse(fail_empty)
+        self.assertEqual(findings_empty, [])
+        self.assertEqual(verdicts_empty, empty_summary["runtimeRules"])
+
+        # Structured failures across every sub-check
+        structured = summarize_runtime_metrics({
+            RULE_SCROLL_STABILITY: {
+                "verdict": "FAIL",
+                "checked": True,
+                "violationCount": 4,
+                "maxScrollDeltaPx": 180.0,
+                "tolerancePx": 2.0,
+                "detailsClosedCount": 1,
+                "focusDropCount": 1,
+                "selectionWipedCount": 1,
+                "scrollViolations": [{"el": "#feed", "beforeScrollTop": 180, "afterScrollTop": 0, "deltaPx": 180}],
+                "detailsViolations": [{"el": "details#sec"}],
+                "focusViolations": [{"el": "input#q", "reason": "blurred"}],
+                "selectionViolations": [{"el": "#pane"}],
+            },
+            RULE_DOM_CHURN: {
+                "verdict": "FAIL",
+                "checked": True,
+                "addedNodes": 3,
+                "removedNodes": 2,
+                "totalChurn": 5,
+                "maxAllowed": 0,
+                "samples": [{"target": "ul#items", "added": 3, "removed": 2}],
+            },
+            RULE_EVENT_IDEMPOTENCY: {
+                "verdict": "FAIL",
+                "checked": True,
+                "violationCount": 2,
+                "duplicateBindingCount": 1,
+                "paste": {"handlersFired": 2, "attachmentsAdded": 2},
+                "click": {"handlersFired": 2},
+                "violations": [
+                    {"kind": "duplicate_listener_binding", "target": "button#ping", "eventType": "click", "count": 2},
+                    {"kind": "paste_multiple_attachments", "target": "textarea#composer", "expected": 1, "actual": 2},
+                ],
+            },
+        })
+        self.assertEqual(structured["scrollStabilityViolationCount"], 4)
+        self.assertEqual(structured["domChurnTotal"], 5)
+        self.assertEqual(structured["pasteHandlersFired"], 2)
+        self.assertEqual(structured["clickHandlersFired"], 2)
+
+        hard_fail, findings, verdicts = evaluate_runtime_invariants(structured)
+        self.assertTrue(hard_fail)
+        self.assertEqual(
+            verdicts,
+            {
+                RULE_SCROLL_STABILITY: "FAIL",
+                RULE_DOM_CHURN: "FAIL",
+                RULE_EVENT_IDEMPOTENCY: "FAIL",
+            },
+        )
+        joined = " | ".join(findings)
+        self.assertIn("scroll drift >2px", joined)
+        self.assertIn("open <details> closed", joined)
+        self.assertIn("focus/caret lost", joined)
+        self.assertIn("window.getSelection() wiped", joined)
+        self.assertIn("ul#items(+3/-2)", joined)
+        self.assertIn("duplicate_listener_binding@button#ping(clickx2)", joined)
+        self.assertIn("paste_multiple_attachments@textarea#composer(expected=1,actual=2)", joined)
+
+        # Custom max_dom_churn allows small churn cleanly
+        churn_ok_fail, _, churn_ok_verdicts = evaluate_runtime_invariants(
+            {"runtimeInvariants": {RULE_DOM_CHURN: {"verdict": "PASS", "addedNodes": 1, "removedNodes": 1}}},
+            max_dom_churn=2,
+        )
+        self.assertFalse(churn_ok_fail)
+        self.assertEqual(churn_ok_verdicts[RULE_DOM_CHURN], "PASS")
+
+        # Flat-metric fallback paths when runtimeInvariants dict is omitted
+        flat_fail, flat_findings, flat_verdicts = evaluate_runtime_invariants({
+            "scrollStabilityViolationCount": 1,
+            "detailsClosedCount": 1,
+            "domChurnAddedNodes": 2,
+            "domChurnRemovedNodes": 0,
+            "duplicateListenerBindingCount": 1,
+        })
+        self.assertTrue(flat_fail)
+        self.assertEqual(
+            flat_verdicts,
+            {
+                RULE_SCROLL_STABILITY: "FAIL",
+                RULE_DOM_CHURN: "FAIL",
+                RULE_EVENT_IDEMPOTENCY: "FAIL",
+            },
+        )
+        self.assertEqual(len(flat_findings), 3)
+
+    def test_mocked_cdp_capture_wires_runtime_probes_and_fails_closed_on_probe_error(self):
+        clean_dom = {
+            "docOverflowX": 0,
+            "overlapCount": 0,
+            "clippedCount": 0,
+            "verticalClippedCount": 0,
+            "flexShrinkCount": 0,
+            "modalIssueCount": 0,
+            "modalLowApcaCount": 0,
+            "consoleErrorCount": 0,
+            "emojiCount": 0,
+            "sub24Count": 0,
+            "lowApcaCount": 0,
+        }
+        cdp_list_body = b'[{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9999/devtools/page/1"}]'
+        cfg = GateConfig(chromium_bin="/mock/chromium", slop_check=False)
+        rt_cfg = RuntimeChecksConfig(rules=ALL_RUNTIME_RULES, poll_ticks=2, poll_tick_ms=80)
+        reg = TierRegistry().register(Tier1DomPlugin())
+        ctx = GateContext(config=cfg)
+
+        def _run_mocked(probe_results: dict, *, raise_on_rule: str | None = None):
+            ws = _MockRuntimeCDPWebSocket(
+                dom_metrics=clean_dom,
+                probe_results=probe_results,
+                raise_on_rule=raise_on_rule,
+            )
+            with TemporaryDirectory() as td:
+                with (
+                    mock.patch("ui_gate.capture.asyncio.sleep", new=mock.AsyncMock()),
+                    mock.patch("ui_gate.capture.subprocess.Popen", return_value=_FakeChromiumProc()),
+                    mock.patch("ui_gate.capture.urllib.request.urlopen", return_value=_FakeUrlResp(cdp_list_body)),
+                    mock.patch("websockets.connect", return_value=ws),
+                ):
+                    samples = capture_screens(
+                        url="http://127.0.0.1:4173/",
+                        out_dir=Path(td) / "caps",
+                        cfg=cfg,
+                        viewports=[(640, 480, False)],
+                        settle_s=0.0,
+                        runtime_checks=rt_cfg,
+                    )
+                    report = run_pipeline(samples, reg, ctx, target_url="http://127.0.0.1:4173/")
+            return samples, report, ws
+
+        # 1. Passing mocked CDP runtime sweep installs init script & evaluates all 3 async probes
+        pass_probes = {
+            RULE_DOM_CHURN: {"rule": RULE_DOM_CHURN, "verdict": "PASS", "addedNodes": 0, "removedNodes": 0, "totalChurn": 0},
+            RULE_SCROLL_STABILITY: {"rule": RULE_SCROLL_STABILITY, "verdict": "PASS", "violationCount": 0, "maxScrollDeltaPx": 0.0},
+            RULE_EVENT_IDEMPOTENCY: {
+                "rule": RULE_EVENT_IDEMPOTENCY,
+                "verdict": "PASS",
+                "violationCount": 0,
+                "duplicateBindingCount": 0,
+                "paste": {"handlersFired": 1, "attachmentsAdded": 1},
+                "click": {"handlersFired": 1},
+            },
+        }
+        samples_ok, rep_ok, ws_ok = _run_mocked(pass_probes)
+        self.assertEqual(len(samples_ok), 1)
+        self.assertTrue(
+            any("__uiGateEventSpy" in s for s in ws_ok.init_scripts),
+            "capture_screens must install RUNTIME_INIT_INSTRUMENTATION_JS when runtime checks are enabled",
+        )
+        for rule_id in ALL_RUNTIME_RULES:
+            self.assertTrue(
+                any(f"'{rule_id}'" in expr and awaited for expr, awaited in ws_ok.evals),
+                f"Expected async CDP evaluation for {rule_id}",
+            )
+        self.assertEqual(rep_ok.overall_verdict, "PASS", rep_ok.findings)
+        self.assertEqual(
+            rep_ok.to_dict()["runtime_invariants"],
+            {
+                RULE_SCROLL_STABILITY: "PASS",
+                RULE_DOM_CHURN: "PASS",
+                RULE_EVENT_IDEMPOTENCY: "PASS",
+            },
+        )
+
+        # 2. Violating mocked CDP results fail Tier-1 pipeline cleanly
+        fail_probes = {
+            RULE_DOM_CHURN: {"rule": RULE_DOM_CHURN, "verdict": "FAIL", "addedNodes": 2, "removedNodes": 2, "totalChurn": 4},
+            RULE_SCROLL_STABILITY: {
+                "rule": RULE_SCROLL_STABILITY,
+                "verdict": "FAIL",
+                "violationCount": 1,
+                "maxScrollDeltaPx": 90.0,
+                "scrollViolations": [{"el": "#feed", "beforeScrollTop": 90, "afterScrollTop": 0, "deltaPx": 90}],
+            },
+            RULE_EVENT_IDEMPOTENCY: {
+                "rule": RULE_EVENT_IDEMPOTENCY,
+                "verdict": "FAIL",
+                "violationCount": 1,
+                "duplicateBindingCount": 0,
+                "paste": {"handlersFired": 2, "attachmentsAdded": 2},
+                "violations": [{"kind": "paste_multiple_attachments", "target": "#composer", "expected": 1, "actual": 2}],
+            },
+        }
+        _, rep_fail, _ = _run_mocked(fail_probes)
+        self.assertEqual(rep_fail.overall_verdict, "FAIL")
+        self.assertEqual(
+            rep_fail.to_dict()["runtime_invariants"],
+            {
+                RULE_SCROLL_STABILITY: "FAIL",
+                RULE_DOM_CHURN: "FAIL",
+                RULE_EVENT_IDEMPOTENCY: "FAIL",
+            },
+        )
+
+        # 3. Probe JS exception must fail closed (never silently PASS or SKIP)
+        _, rep_err, _ = _run_mocked(pass_probes, raise_on_rule=RULE_SCROLL_STABILITY)
+        self.assertEqual(rep_err.overall_verdict, "FAIL")
+        self.assertEqual(rep_err.to_dict()["runtime_invariants"][RULE_SCROLL_STABILITY], "FAIL")
 
 
 if __name__ == "__main__":

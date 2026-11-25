@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import http.server
 import json
-import shutil
 import threading
 import unittest
 from pathlib import Path
@@ -21,10 +20,13 @@ from ui_gate.mermaid import render_flow_markdown_report
 from ui_gate.tiers.tier1_dom import Tier1DomPlugin
 from ui_gate.tiers.tier1_guardrails import (
     CANONICAL_FIVE_STATES,
+    PERF_INIT_INSTRUMENTATION_JS,
+    READ_PERF_METRICS_JS,
     RULE_CLS,
     RULE_FIVE_STATE,
     RULE_LATENCY,
     RULE_SLOP,
+    build_slop_probe_js,
     evaluate_flow_state_coverage,
     evaluate_perf_budgets,
     evaluate_slop_metrics,
@@ -32,6 +34,11 @@ from ui_gate.tiers.tier1_guardrails import (
     normalize_ui_state,
     parse_required_states,
 )
+
+try:
+    from _chromium_gate import require_chromium
+except ImportError:  # pragma: no cover - when invoked as tests.test_merge_guardrails
+    from tests._chromium_gate import require_chromium
 
 
 def _make_png(path: Path) -> Path:
@@ -332,12 +339,44 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
             self.assertIn("UI_GATE_REQUIRE_FIVE_STATES", wf)
             self.assertIn("UI_GATE_MAX_CLS", wf)
 
+    def test_guardrail_probe_builders_embed_thresholds_and_hooks(self):
+        """Always-on fallback check for guardrail JS probe builders (zero Chromium required)."""
+        self.assertIn("__uiGatePerf", PERF_INIT_INSTRUMENTATION_JS)
+        self.assertIn("layout-shift", PERF_INIT_INSTRUMENTATION_JS)
+        self.assertIn("first-contentful-paint", PERF_INIT_INSTRUMENTATION_JS)
+        self.assertIn("clsTotal", READ_PERF_METRICS_JS)
+        self.assertIn("fcpMs", READ_PERF_METRICS_JS)
+        self.assertTrue(PERF_INIT_INSTRUMENTATION_JS.isascii())
+        self.assertTrue(READ_PERF_METRICS_JS.isascii())
+
+        slop_js = build_slop_probe_js(
+            slop_ignore_selector=".user-markdown",
+            max_gradient_text=1,
+            max_neon_glows=2,
+            max_glass_surfaces=4,
+            max_nested_boxes=5,
+            max_badge_cluster=7,
+            max_font_families=4,
+            max_non_composited_animations=1,
+        )
+        self.assertIn('"ignoreSelector": ".user-markdown"', slop_js)
+        self.assertIn('"maxGradientText": 1', slop_js)
+        self.assertIn('"maxNeonGlows": 2', slop_js)
+        self.assertIn('"maxGlassSurfaces": 4', slop_js)
+        self.assertIn('"maxNestedBoxes": 5', slop_js)
+        self.assertIn('"maxBadgeCluster": 7', slop_js)
+        self.assertIn('"maxFontFamilies": 4', slop_js)
+        self.assertIn('"maxNonCompositedAnimations": 1', slop_js)
+        self.assertIn("ai_slop_copy", slop_js)
+        self.assertIn("gradient_text", slop_js)
+        self.assertIn("neon_glow", slop_js)
+        self.assertFalse(any(ord(ch) >= 0x1F000 for ch in slop_js))
+
 
 class TestMergeGuardrailsLiveChromium(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = GateConfig()
-        if not shutil.which(self.cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, self.cfg, category="tier1-merge-guardrails-cdp")
 
     def test_live_chromium_cls_and_latency_guardrails(self):
         stable_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>

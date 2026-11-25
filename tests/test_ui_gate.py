@@ -21,10 +21,15 @@ from ui_gate.capture import (
 )
 from ui_gate.config import GateConfig
 from ui_gate.core import GateContext, ScreenSample, TierRegistry, TierResult, aggregate_verdict, run_pipeline
-from ui_gate.tiers.tier1_dom import Tier1DomPlugin, apca_lc
+from ui_gate.tiers.tier1_dom import Tier1DomPlugin, apca_lc, build_emoji_probe_js, build_tier1_dom_probe_js
 from ui_gate.tiers.tier2_pixels import Tier2PixelsPlugin, compute_pixel_metrics
 from ui_gate.tiers.tier3_systemone import Tier3SystemOnePlugin, classify_verdict
 from ui_gate.tiers.tier4_vlm import Tier4VlmPlugin, judge_pairwise
+
+try:
+    from _chromium_gate import require_chromium
+except ImportError:  # pragma: no cover - when invoked as tests.test_ui_gate
+    from tests._chromium_gate import require_chromium
 
 
 class _MockHTTPServer:
@@ -128,12 +133,10 @@ class TestUiGate(unittest.TestCase):
             self.assertEqual(plug.run(s_emoji, ctx_allow).verdict, "PASS")
 
     def test_live_chromium_tier1_emoji_guard(self):
-        import shutil
         from ui_gate.capture import capture_screens
 
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-dom-cdp")
 
         rocket = chr(0x1F680)
         bolt = chr(0x26A1)
@@ -344,19 +347,59 @@ class TestUiGate(unittest.TestCase):
             self.assertTrue(bool(hook.stat().st_mode & 0o111))
 
     def test_tier1_dom_probe_clips_scroll_container_overlaps(self):
-        from ui_gate.tiers.tier1_dom import build_tier1_dom_probe_js
-
         js = build_tier1_dom_probe_js()
         self.assertIn("visibleClipRect", js)
         self.assertIn("isClippedOverflow", js)
         self.assertIn("a.vr.right", js)
 
-    def test_tier1_console_error_gate_and_live_capture(self):
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        import shutil
-        from ui_gate.capture import capture_screens
+    def test_tier1_dom_probe_builders_and_apca_edge_cases(self):
+        """Always-on fallback Tier-1 DOM/APCA checks (runs even without Chromium)."""
+        # Verify APCA edge cases: identity, light-on-dark vs dark-on-light polarity, soft-clamp
+        self.assertEqual(apca_lc((120, 120, 120), (120, 120, 120)), 0.0)
+        self.assertEqual(apca_lc((0, 0, 0), (1, 1, 1)), 0.0)
+        dark_on_light = apca_lc((15, 23, 42), (248, 250, 252))
+        light_on_dark = apca_lc((248, 250, 252), (15, 23, 42))
+        self.assertGreater(dark_on_light, 90.0)
+        self.assertGreater(light_on_dark, 90.0)
 
-        # Deterministic unit verdict on consoleErrorCount
+        # Verify DOM probe JS embeds custom thresholds and required check hooks
+        js = build_tier1_dom_probe_js(
+            emoji_ignore_selector=".user-msg",
+            min_apca_body_lc=62,
+            min_apca_large_lc=48,
+            min_modal_apca_body_lc=50,
+            min_modal_apca_large_lc=38,
+            min_modal_opacity=0.92,
+            min_modal_bg_alpha=0.89,
+            min_modal_backdrop_alpha=0.40,
+            vertical_clip_tolerance_px=2,
+            horizontal_clip_tolerance_px=3,
+            max_overlap_area_px=20,
+            viewport_width=374,
+            viewport_height=844,
+        )
+        self.assertIn('"minApcaBodyLc": 62', js)
+        self.assertIn('"minModalOpacity": 0.92', js)
+        self.assertIn('"verticalClipTolerancePx": 2', js)
+        self.assertIn('"viewportWidth": 374', js)
+        self.assertIn('const emojiIgnoreSelector = ".user-msg";', js)
+        self.assertIn("elementFromPoint", js)
+        self.assertIn("flexShrink", js)
+        self.assertIn("findObscuringBackdrop", js)
+
+        emoji_js = build_emoji_probe_js(emoji_ignore_selector='[data-user="1"]')
+        self.assertIn('const emojiIgnoreSelector = "[data-user=\\"1\\"]";', emoji_js)
+        self.assertIn("scanUiEmojis", emoji_js)
+
+        # Empty dom_metrics must return explicit SKIP, never silent PASS
+        with TemporaryDirectory() as td:
+            p = _make_png(Path(td) / "s.png")
+            res_empty = Tier1DomPlugin().run(ScreenSample("e", "e", (390, 844), p, p, {}), GateContext(config=GateConfig()))
+            self.assertEqual(res_empty.verdict, "SKIP")
+            self.assertTrue(any("No DOM metrics captured" in f for f in res_empty.findings))
+
+    def test_tier1_console_error_gate(self):
+        # Deterministic unit verdict on consoleErrorCount (never skipped when Chromium is absent)
         with TemporaryDirectory() as td:
             p = _make_png(Path(td) / "s.png")
             plugin = Tier1DomPlugin()
@@ -372,16 +415,19 @@ class TestUiGate(unittest.TestCase):
             )
             res = plugin.run(bad, ctx)
             self.assertEqual(res.verdict, "FAIL")
-            self.assertTrue(any("console/page error" in f for f in res.findings))
+            self.assertTrue(any("console/page error" in f and "ReferenceError: boom" in f for f in res.findings))
 
             # Allowed threshold honors config
             res_ok = plugin.run(bad, GateContext(config=GateConfig(max_console_errors=1)))
             self.assertEqual(res_ok.verdict, "PASS")
 
+    def test_live_chromium_console_error_capture(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from ui_gate.capture import capture_screens
+
         # Live headless Chromium capture verifies real console.error & uncaught exception capture
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium not installed")
+        require_chromium(self, cfg, category="tier1-dom-cdp")
 
         html = (
             "<!doctype html><html><body><h1>Console Test</h1>"
@@ -525,12 +571,10 @@ class TestUiGate(unittest.TestCase):
         self.assertEqual(ns.states_file, "states.json")
 
     def test_live_chromium_vertical_clip_ellipsis_flex_shrink_modal_and_state_sweep(self):
-        import shutil
         from ui_gate.capture import capture_screens
 
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-dom-cdp")
 
         pages = {
             # 1. Vertical clipping TRUE POSITIVE vs intentional ellipsis & sr-only TRUE NEGATIVE
@@ -720,12 +764,10 @@ class TestUiGate(unittest.TestCase):
         """Tier 1 overlap detection must ignore pairs where one control is
         occluded behind an opaque drawer/modal/backdrop scrim, while still
         catching real same-layer partial overlaps."""
-        import shutil
         from ui_gate.capture import capture_screens
 
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-dom-cdp")
 
         drawer_html = """<!doctype html><html><head><style>
             body { margin: 0; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
@@ -934,12 +976,10 @@ class TestUiGate(unittest.TestCase):
             self.assertTrue(any("button#tab-backlog" in f and "axis=x" in f and "128>60px" in f for f in r_flex_x.findings), r_flex_x.findings)
 
     def test_live_chromium_foldable_tablet_overflow_clipping_and_flex_shrink_gate(self):
-        import shutil
         from ui_gate.capture import capture_screens
 
         cfg = GateConfig()
-        if not shutil.which(cfg.chromium_bin):
-            self.skipTest("Chromium binary not installed")
+        require_chromium(self, cfg, category="tier1-dom-cdp")
 
         clean_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
             * { box-sizing: border-box; }

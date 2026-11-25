@@ -1,0 +1,189 @@
+"""Unit tests for the shared Chromium availability gate and skip-reason summary."""
+from __future__ import annotations
+
+import io
+import os
+import stat
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from ui_gate.config import GateConfig
+
+try:
+    import _chromium_gate
+except ImportError:  # pragma: no cover - when invoked as tests.test_chromium_gate
+    from tests import _chromium_gate
+
+from _chromium_gate import (
+    ChromiumSkipRecord,
+    emit_skip_summary,
+    format_skip_summary,
+    get_recorded_skips,
+    is_chromium_required,
+    is_skip_summary_enabled,
+    record_chromium_skip,
+    require_chromium,
+    reset_skip_registry,
+    resolve_chromium_binary,
+)
+
+
+class _DummyCase(unittest.TestCase):
+    def runTest(self):  # pragma: no cover - helper container for TestCase methods
+        pass
+
+
+class TestChromiumGate(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_skips = list(get_recorded_skips())
+        reset_skip_registry()
+
+    def tearDown(self) -> None:
+        reset_skip_registry()
+        for rec in self._saved_skips:
+            record_chromium_skip(
+                rec.test_id,
+                category=rec.category,
+                chromium_bin=rec.chromium_bin,
+                reason=rec.reason,
+            )
+
+    def test_resolve_chromium_binary_explicit_executable_and_missing(self):
+        with TemporaryDirectory() as td:
+            exe = Path(td) / "fake-chromium"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+
+            self.assertEqual(resolve_chromium_binary(str(exe)), str(exe))
+
+            non_exec = Path(td) / "not-exec"
+            non_exec.write_text("plain", encoding="utf-8")
+            self.assertIsNone(resolve_chromium_binary(str(non_exec)))
+            self.assertIsNone(resolve_chromium_binary(str(Path(td) / "missing-bin")))
+            self.assertIsNone(resolve_chromium_binary(""))
+
+    def test_require_chromium_returns_path_without_recording_skip(self):
+        case = _DummyCase()
+        cfg = GateConfig(chromium_bin="/fake/bin/chromium")
+        with mock.patch.object(_chromium_gate, "resolve_chromium_binary", return_value="/fake/bin/chromium"):
+            resolved = require_chromium(case, cfg, category="tier1-dom-cdp")
+        self.assertEqual(resolved, "/fake/bin/chromium")
+        self.assertEqual(get_recorded_skips(), ())
+
+    def test_require_chromium_records_explicit_skip_when_not_required(self):
+        case = _DummyCase()
+        cfg = GateConfig(chromium_bin="/nonexistent/chromium-test-bin")
+        with mock.patch.dict(os.environ, {"UI_GATE_REQUIRE_CHROMIUM": ""}, clear=False):
+            with self.assertRaises(unittest.SkipTest) as ctx:
+                require_chromium(case, cfg, category="tier1-runtime-cdp")
+
+        msg = str(ctx.exception)
+        self.assertIn("[SKIP:tier1-runtime-cdp]", msg)
+        self.assertIn("/nonexistent/chromium-test-bin", msg)
+        self.assertIn("UI_GATE_REQUIRE_CHROMIUM=1", msg)
+
+        recorded = get_recorded_skips()
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0].category, "tier1-runtime-cdp")
+        self.assertEqual(recorded[0].chromium_bin, "/nonexistent/chromium-test-bin")
+
+        # Duplicate recording for same test+category is deduplicated
+        with mock.patch.dict(os.environ, {"UI_GATE_REQUIRE_CHROMIUM": ""}, clear=False):
+            with self.assertRaises(unittest.SkipTest):
+                require_chromium(case, cfg, category="tier1-runtime-cdp")
+        self.assertEqual(len(get_recorded_skips()), 1)
+
+    def test_require_chromium_fails_closed_when_required(self):
+        case = _DummyCase()
+        cfg = GateConfig(chromium_bin="/nonexistent/chromium-test-bin")
+        with mock.patch.dict(os.environ, {"UI_GATE_REQUIRE_CHROMIUM": "1"}, clear=False):
+            self.assertTrue(is_chromium_required())
+            with self.assertRaises(AssertionError) as ctx:
+                require_chromium(case, cfg, category="tier1-runtime-cdp")
+
+        msg = str(ctx.exception)
+        self.assertIn("[REQUIRED:tier1-runtime-cdp]", msg)
+        self.assertIn("UI_GATE_REQUIRE_CHROMIUM=1", msg)
+        self.assertEqual(get_recorded_skips(), ())
+
+    def test_format_and_emit_skip_summary(self):
+        self.assertEqual(format_skip_summary([]), "")
+        buf_empty = io.StringIO()
+        self.assertFalse(emit_skip_summary(stream=buf_empty, entries=[]))
+        self.assertEqual(buf_empty.getvalue(), "")
+
+        entries = [
+            ChromiumSkipRecord("test_tier1_runtime.TestTier1RuntimeInvariants.test_a", "tier1-runtime-cdp", "chromium", "missing"),
+            ChromiumSkipRecord("test_tier1_runtime.TestTier1RuntimeInvariants.test_b", "tier1-runtime-cdp", "chromium", "missing"),
+            ChromiumSkipRecord("test_ui_gate.TestUiGate.test_c", "tier1-dom-cdp", "chromium", "missing"),
+        ]
+        summary = format_skip_summary(entries)
+        self.assertIn("SKIP SUMMARY: 3 Chromium-dependent test(s) skipped", summary)
+        self.assertIn("tier1-runtime-cdp (2): test_a, test_b", summary)
+        self.assertIn("tier1-dom-cdp (1): test_c", summary)
+        self.assertIn("UI_GATE_REQUIRE_CHROMIUM=1", summary)
+        self.assertIn("Fallback unit-level Tier-1", summary)
+        # Guarantee zero non-ASCII / emoji characters in summary output
+        self.assertTrue(summary.isascii(), summary)
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"UI_GATE_SKIP_SUMMARY": "1"}, clear=False):
+            self.assertTrue(is_skip_summary_enabled())
+            self.assertTrue(emit_skip_summary(stream=buf, entries=entries))
+        self.assertEqual(buf.getvalue(), summary)
+
+        buf_off = io.StringIO()
+        with mock.patch.dict(os.environ, {"UI_GATE_SKIP_SUMMARY": "0"}, clear=False):
+            self.assertFalse(is_skip_summary_enabled())
+            self.assertFalse(emit_skip_summary(stream=buf_off, entries=entries))
+        self.assertEqual(buf_off.getvalue(), "")
+
+    def test_subprocess_emits_skip_summary_and_honors_fail_closed_env(self):
+        repo_root = Path(__file__).resolve().parent.parent
+
+        env_skip = {
+            **os.environ,
+            "UI_GATE_CHROMIUM_BIN": "/nonexistent/ui-gate-missing-chromium",
+            "UI_GATE_REQUIRE_CHROMIUM": "0",
+            "UI_GATE_SKIP_SUMMARY": "1",
+        }
+        proc_skip = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_tier1_runtime.py"],
+            cwd=str(repo_root),
+            env=env_skip,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc_skip.returncode, 0, proc_skip.stderr)
+        self.assertIn("[ui-gate tests] SKIP SUMMARY: 4 Chromium-dependent test(s) skipped", proc_skip.stderr)
+        self.assertIn("tier1-runtime-cdp (4)", proc_skip.stderr)
+
+        env_fail = {
+            **env_skip,
+            "UI_GATE_REQUIRE_CHROMIUM": "1",
+        }
+        proc_fail = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "tests.test_tier1_runtime.TestTier1RuntimeInvariants.test_live_cdp_dom_churn_catches_unchanged_innerhtml_and_passes_noop",
+            ],
+            cwd=str(repo_root),
+            env=env_fail,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(proc_fail.returncode, 0, "UI_GATE_REQUIRE_CHROMIUM=1 must fail closed")
+        self.assertIn("[REQUIRED:tier1-runtime-cdp]", proc_fail.stderr)
+        self.assertNotIn("SKIP SUMMARY:", proc_fail.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
