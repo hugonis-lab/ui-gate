@@ -21,7 +21,36 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install package
         run: python3 -m pip install -e .
-      - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
+      - name: Run unit and Tier-1 Chromium gate tests
+        env:
+          UI_GATE_REQUIRE_CHROMIUM: "1"
+          UI_GATE_SKIP_SUMMARY: "1"
+        run: |
+          set -o pipefail
+          LOG_FILE="${RUNNER_TEMP:-/tmp}/ui-gate-test.log"
+          BIN="$(python3 -c 'from ui_gate.config import GateConfig; from tests._chromium_gate import resolve_chromium_binary; cfg = GateConfig(); print(resolve_chromium_binary(cfg.chromium_bin) or "")')"
+          echo "Detected Chromium binary: ${BIN:-<missing>}"
+          if [ -n "$BIN" ]; then
+            "$BIN" --version || true
+          fi
+          set +e
+          python3 -m unittest discover -s tests -v 2>&1 | tee "$LOG_FILE"
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### ui-gate CI (Python ${{ matrix.python-version }})"
+              echo "- Chromium binary: \`${BIN:-missing}\`"
+              echo "- Fail-closed gate (\`UI_GATE_REQUIRE_CHROMIUM\`): \`${UI_GATE_REQUIRE_CHROMIUM}\`"
+              echo "- Test exit code: \`${STATUS}\`"
+              SUMMARY_LINES="$(grep -E '^(Ran [0-9]+ tests?|OK|FAILED)' "$LOG_FILE" | tail -n 2 || true)"
+              if [ -n "$SUMMARY_LINES" ]; then
+                echo '```text'
+                printf '%s\n' "$SUMMARY_LINES"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$STATUS"
       - name: Verify CLI entrypoint
         run: ui-gate --help >/dev/null
