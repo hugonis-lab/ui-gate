@@ -54,3 +54,45 @@ jobs:
           exit "$STATUS"
       - name: Verify CLI entrypoint
         run: ui-gate --help >/dev/null
+
+  flide-engine:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install flide engine test dependencies (torch and triton)
+        run: |
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.12"
+          python3 -m pip install -e ".[flide-test]"
+      - name: Run flide_int8_sm86 engine tests (fail-closed on torch and triton)
+        env:
+          UI_GATE_REQUIRE_FLIDE_DEPS: "1"
+          UI_GATE_SKIP_SUMMARY: "1"
+        run: |
+          set -o pipefail
+          LOG_FILE="${RUNNER_TEMP:-/tmp}/ui-gate-flide-test.log"
+          python3 -c 'import torch, triton; print(f"torch={torch.__version__} triton={triton.__version__} cuda={torch.cuda.is_available()}")'
+          set +e
+          python3 -m unittest discover -s tests -p "test_flide*.py" -v 2>&1 | tee "$LOG_FILE"
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### ui-gate Flide Engine CI (Python ${{ matrix.python-version }})"
+              echo "- Fail-closed deps gate (\`UI_GATE_REQUIRE_FLIDE_DEPS\`): \`${UI_GATE_REQUIRE_FLIDE_DEPS}\`"
+              echo "- Fail-closed CUDA gate (\`UI_GATE_REQUIRE_FLIDE_CUDA\`): \`${UI_GATE_REQUIRE_FLIDE_CUDA:-0}\`"
+              echo "- Test exit code: \`${STATUS}\`"
+              SUMMARY_LINES="$(grep -E '^(Ran [0-9]+ tests?|OK|FAILED)' "$LOG_FILE" | tail -n 2 || true)"
+              if [ -n "$SUMMARY_LINES" ]; then
+                echo '```text'
+                printf '%s\n' "$SUMMARY_LINES"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$STATUS"

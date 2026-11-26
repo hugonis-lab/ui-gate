@@ -1,19 +1,45 @@
 """Unit & integration tests for ui_gate.engines.flide_int8_sm86.
 
 Covers initialization & configuration, CPU-side mocked compute paths,
-CUDA sm_86+ Triton kernel compute paths (guarded by skipUnless(supported_i8(0))),
-failure / abstain behavior, and the install/main wiring against isolated fake
-``flide.*`` modules.  No hardcoded user paths, hostnames, or emojis.
+CUDA sm_86+ Triton kernel compute paths, failure / abstain behavior,
+minimal-install packaging/API contract checks, and the install/main wiring
+against isolated fake ``flide.*`` modules.
+
+Tests that require ``torch`` + ``triton`` or CUDA sm_86+ are gated via
+``tests._flide_gate`` rather than silent class-level skip decorators:
+
+* Install CPU/mocked dependencies with ``pip install -e ".[flide-test]"``
+  (enforced fail-closed in CI with ``UI_GATE_REQUIRE_FLIDE_DEPS=1``).
+* Enforce GPU Triton kernel execution on Ampere+ hosts with
+  ``UI_GATE_REQUIRE_FLIDE_CUDA=1``.
+* Any remaining skips emit an explicit ASCII summary to ``stderr`` and
+  ``GITHUB_STEP_SUMMARY`` unless ``UI_GATE_SKIP_SUMMARY=0``.
 """
 from __future__ import annotations
 
+import ast
 import importlib
 import os
 import subprocess
 import sys
+import tomllib
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
+
+try:
+    from _flide_gate import (
+        probe_flide_cuda,
+        require_flide_cuda_class,
+        require_flide_deps_class,
+    )
+except ImportError:  # pragma: no cover - when invoked as tests.test_flide_engine
+    from tests._flide_gate import (
+        probe_flide_cuda,
+        require_flide_cuda_class,
+        require_flide_deps_class,
+    )
 
 try:
     import torch
@@ -41,16 +67,25 @@ except Exception as exc:  # pragma: no cover - minimal install without torch/tri
     _IMPORT_ERROR = exc
 
 
-def _cuda_ok() -> bool:
-    if not HAS_DEPS:
-        return False
-    try:
-        return bool(flide_mod.supported_i8(0))
-    except Exception:
-        return False
+CUDA_OK, _CUDA_DETAIL = probe_flide_cuda(
+    has_deps=HAS_DEPS,
+    torch_mod=torch,
+    flide_mod=flide_mod,
+    import_error=_IMPORT_ERROR,
+    device=0,
+)
 
-
-CUDA_OK = _cuda_ok()
+_require_flide_deps = require_flide_deps_class(
+    has_deps=HAS_DEPS,
+    import_error=_IMPORT_ERROR,
+    category="flide-engine-deps",
+)
+_require_flide_cuda = require_flide_cuda_class(
+    has_deps=HAS_DEPS,
+    cuda_ok=CUDA_OK,
+    cuda_detail=_CUDA_DETAIL,
+    category="flide-engine-cuda",
+)
 
 
 def _make_fake_flide_modules():
@@ -200,7 +235,7 @@ def _make_visual(with_bias=True):
     return FakeVisual()
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestModuleConstants(unittest.TestCase):
     def test_module_constants_exist(self):
         self.assertIs(flide_mod.INT8, torch.int8)
@@ -251,7 +286,7 @@ class TestModuleConstants(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestSupportedI8(unittest.TestCase):
     def test_false_when_cuda_unavailable(self):
         with mock.patch.object(torch.cuda, "is_available", return_value=False):
@@ -276,7 +311,7 @@ class TestSupportedI8(unittest.TestCase):
             self.assertTrue(flide_mod.supported_i8(0))
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestQAct(unittest.TestCase):
     def test_init(self):
         xq = torch.zeros((8, 16), dtype=flide_mod.INT8)
@@ -319,7 +354,7 @@ class TestQAct(unittest.TestCase):
             qa.index_select(0, torch.tensor([0, 1]))
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestInt8WeightCPU(unittest.TestCase):
     def _make_weight(self, n=24, k=16, tail_rows=0, with_bias=False, dtype=None):
         dt = torch.float32 if dtype is None else dtype
@@ -539,7 +574,7 @@ class TestInt8WeightCPU(unittest.TestCase):
         self.assertTrue(torch.allclose(seen["bias"], bias))
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestQuantizeRowsI8(unittest.TestCase):
     def test_float32_reconstruction_accuracy(self):
         torch.manual_seed(0)
@@ -591,7 +626,7 @@ class TestQuantizeRowsI8(unittest.TestCase):
         self.assertTrue((s > 0).all())
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestCheckGpuPowerCap(unittest.TestCase):
     def test_zero_max_watts_abstains(self):
         with mock.patch("subprocess.check_output") as mock_out:
@@ -629,7 +664,7 @@ class TestCheckGpuPowerCap(unittest.TestCase):
                 flide_mod.check_gpu_power_cap(100)
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestMain(unittest.TestCase):
     def _run_main(self, env, flide_main_result, check_side_effect=None):
         fake_cli = types.ModuleType("flide.cli")
@@ -671,7 +706,7 @@ class TestMain(unittest.TestCase):
         install_mock.assert_not_called()
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestQuantizeVisualBlocksI8(unittest.TestCase):
     def test_mlp_mode_quantizes_fc1_fc2_only(self):
         visual = _make_visual(with_bias=True)
@@ -729,7 +764,7 @@ class TestQuantizeVisualBlocksI8(unittest.TestCase):
         self.assertEqual(visual.blocks[0].attn.proj.weight.data.numel(), 0)
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestInstallInt8Patch(unittest.TestCase):
     def test_fp8_patching(self):
         modules, _, _ = _make_fake_flide_modules()
@@ -935,7 +970,7 @@ class TestInstallInt8Patch(unittest.TestCase):
             self.assertEqual(qvis.VisionGraphs.init_count, 1)
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestFfnFusedInt8CPU(unittest.TestCase):
     def _weights(self):
         gu_w = torch.randn(48, 16)
@@ -1079,7 +1114,7 @@ class TestFfnFusedInt8CPU(unittest.TestCase):
         self.assertEqual(out.shape, (2, 24))
 
 
-@unittest.skipUnless(HAS_DEPS, "torch and triton are required; minimal install skipped")
+@_require_flide_deps
 class TestEmptyBatchCPU(unittest.TestCase):
     def test_quantize_tokens_i8_m0(self):
         q, s, M = flide_mod.quantize_tokens_i8(torch.zeros(0, 64))
@@ -1124,7 +1159,7 @@ class TestEmptyBatchCPU(unittest.TestCase):
         self.assertEqual(out.shape, (0, 8))
 
 
-@unittest.skipUnless(CUDA_OK, "CUDA sm_86+ required for Triton kernel tests")
+@_require_flide_cuda
 class TestCudaKernels(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
@@ -1484,6 +1519,76 @@ class TestCudaKernels(unittest.TestCase):
         x = torch.randn(3, K, device="cuda", dtype=torch.bfloat16)
         with self.assertRaises(Exception):
             flide_mod.vit_mlp_fused_int8(fc1, fc2, x)
+
+
+class TestFlideEngineMinimalInstallContract(unittest.TestCase):
+    """Always-on contract tests that execute even in minimal installs without torch/triton."""
+
+    def test_flide_engine_source_syntax_symbols_and_env_flags(self):
+        engine_path = (
+            Path(__file__).resolve().parent.parent
+            / "ui_gate"
+            / "engines"
+            / "flide_int8_sm86.py"
+        )
+        self.assertTrue(engine_path.is_file(), f"Missing engine module: {engine_path}")
+        source = engine_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(engine_path))
+
+        defined = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        defined.add(target.id)
+
+        expected_symbols = {
+            "INT8",
+            "INT8_MAX",
+            "OPT_V2",
+            "OPT_FUSED_FFN",
+            "OPT_FUSED_RMS",
+            "OPT_INT8_VISION",
+            "OPT_COMPACT_GRAPHS",
+            "QAct",
+            "Int8Weight",
+            "check_gpu_power_cap",
+            "supported_i8",
+            "quantize_rows_i8",
+            "quantize_tokens_i8",
+            "dequant_i32_into",
+            "dequant_swiglu_quant_i8",
+            "rms_quant_i8",
+            "vit_mlp_fused_int8",
+            "ffn_fused_int8",
+            "install_int8_patch",
+            "main",
+        }
+        missing = expected_symbols - defined
+        self.assertFalse(missing, f"Missing expected flide_int8_sm86 symbols: {sorted(missing)}")
+
+        for flag in (
+            "FLIDE_OPT_V2",
+            "FLIDE_FUSED_FFN",
+            "FLIDE_FUSED_RMS",
+            "FLIDE_INT8_VISION",
+            "FLIDE_COMPACT_GRAPHS",
+            "UI_GATE_MAX_GPU_WATTS",
+        ):
+            self.assertIn(flag, source)
+
+    def test_pyproject_declares_flide_test_extra(self):
+        pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        extras = data["project"]["optional-dependencies"]
+        self.assertIn("flide-test", extras)
+        joined = "\n".join(extras["flide-test"])
+        self.assertIn("torch", joined)
+        self.assertIn("triton", joined)
 
 
 if __name__ == "__main__":

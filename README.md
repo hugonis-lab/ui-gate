@@ -13,6 +13,14 @@ pip install -e .
 cp .env.example .env
 ```
 
+To run the `ui_gate.engines.flide_int8_sm86` CPU/mocked unit tests locally without installing the full serving stack, install the `flide-test` extra (`torch` + `triton` on Linux). For Ampere (`sm_86+`) GPU serving, install the full `flide` extra:
+
+```bash
+pip install -e ".[flide-test]"
+# or full Ampere serving runtime:
+pip install -e ".[flide]"
+```
+
 Edit `.env` to point at your optional System-One or OpenAI-compatible vision endpoints.
 
 ## Quick Start
@@ -84,6 +92,14 @@ All runtime settings live in environment variables (see [`.env.example`](.env.ex
 | `UI_GATE_POLL_TICKS` / `UI_GATE_POLL_TICK_MS` | Poll tick count (default `2`) and per-tick wait duration in ms (default `350`) |
 | `UI_GATE_MAX_DOM_CHURN` / `UI_GATE_DOM_CHURN_IGNORE_SELECTOR` | Maximum allowed `childList` node churn (default `0`) and optional CSS ignore selector for `UI-T1-DOM-CHURN` |
 | `UI_GATE_MAX_GPU_WATTS` | Optional NVML GPU power cap checked before `serve-int8` |
+
+## Testing & Optional Flide Engine Coverage
+
+Run the full unit test suite with `python3 -m unittest discover -s tests -v`.
+
+- **Minimal install (`pip install -e .`)**: runs Tier 1-4 tests, Chromium checks (`UI_GATE_REQUIRE_CHROMIUM=1` to fail closed), and `flide_int8_sm86` contract checks, emitting a plain-text summary for any skipped optional tests.
+- **Flide CPU/mocked suite (`pip install -e ".[flide-test]"`)**: runs all 64 CPU/mocked `flide_int8_sm86` unit tests without a GPU. Set `UI_GATE_REQUIRE_FLIDE_DEPS=1` to fail closed if `torch` or `triton` is unavailable (enforced by the `flide-engine` CI job).
+- **Ampere (`sm_86+`) Triton kernel suite**: runs the remaining 21 CUDA kernel tests on GPUs with compute capability >= 8.0. Set `UI_GATE_REQUIRE_FLIDE_CUDA=1` on a GPU host to fail closed if CUDA `sm_86+` is unavailable.
 
 ## Extending with Plugins
 

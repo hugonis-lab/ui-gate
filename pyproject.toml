@@ -20,6 +20,11 @@ flide = [
     "flide>=0.1.20",
     "torch>=2.12",
     "torchvision",
+    "triton>=3.0; sys_platform == 'linux'",
+]
+flide-test = [
+    "torch>=2.12",
+    "triton>=3.0; sys_platform == 'linux'",
 ]
 
 [project.scripts]
