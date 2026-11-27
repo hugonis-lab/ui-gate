@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Initial composable 4-tier `ui-gate` CLI and `sm_86` INT8 Flide engine plugin.
+- `ui-gate init-ci` command generating Forgejo, GitHub Actions, and pre-push hook templates.
+- Declarative UX flow engine, Mermaid flow reports, and multi-frame System-One scoring.
+- Deterministic Tier-1 DOM, CSS, and flow zero-emoji UI gate.
+- Headless Chromium console error and uncaught JavaScript exception capture.
+- Vertical clipping, flex-shrink collapse, modal bleed-through, and interactive state sweep checks.
+- CDP gates for scroll stability (`UI-T1-SCROLL-STABILITY`), DOM churn (`UI-T1-DOM-CHURN`), and event idempotency (`UI-T1-EVENT-IDEMPOTENCY`).
+- Foldable/tablet viewport presets, mobile zoom-out overflow detection, and element-level clipping reports.
+- Deterministic latency, CLS, 5-state resilience, and generic-AI-slop merge guardrails.
+- Unit test coverage across `ui_gate.capture`, `ui_gate.cli`, `render_ci_template`, `flide_int8_sm86`, and `flide-test` extras with fail-closed CI skip gates.
+
+### Changed
+- Rewrote `README.md` for human readability and documented `ui-gate init-ci` and Tier-1 thresholds.
+- Tightened vertical clip tolerance to 1px and enforced fail-closed Chromium CI gating.
+
+### Fixed
+- Clipped interactive bounding rects by scroll-overflow ancestors to avoid offscreen false positives.
+- Made interactive overlap detection hit-test aware for intentional overlays.
