@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import http.server
 import json
+import math
 import threading
 import unittest
+import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -227,6 +229,51 @@ class TestUiGate(unittest.TestCase):
             ctx = GateContext(config=GateConfig())
             self.assertEqual(plug.run(ScreenSample("c", "c", (128, 128), clean, clean), ctx).verdict, "PASS")
             self.assertEqual(plug.run(ScreenSample("n", "n", (128, 128), noisy, noisy), ctx).verdict, "ABSTAIN")
+
+    def test_tier2_degenerate_tiny_images(self):
+        plug = Tier2PixelsPlugin(max_edge_density=0.35)
+        ctx = GateContext(config=GateConfig())
+        with TemporaryDirectory() as td:
+            # All images with width < 3 or height < 3 must short-circuit cleanly
+            # with zeroed finite metrics (no NaN, no RuntimeWarning, no IndexError)
+            # and return explicit SKIP instead of a silent PASS.
+            for width, height in ((1, 1), (2, 2), (2, 16), (16, 2), (1, 16), (16, 1)):
+                p = Path(td) / f"tiny_{width}x{height}.png"
+                arr = np.full((height, width, 3), 128, dtype=np.uint8)
+                Image.fromarray(arr).save(p, format="PNG")
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    metrics = compute_pixel_metrics(p)
+                self.assertEqual(caught, [], f"Unexpected warnings for {width}x{height}: {caught}")
+                self.assertEqual(metrics["edge_density"], 0.0)
+                self.assertEqual(metrics["mean_grad"], 0.0)
+                self.assertEqual(metrics["lum_entropy_bits"], 0.0)
+                self.assertEqual(metrics["saliency_centroid"], [0.5, 0.5])
+                self.assertTrue(metrics.get("degenerate"))
+                self.assertEqual(metrics.get("image_size"), [width, height])
+                for key in ("edge_density", "mean_grad", "lum_entropy_bits"):
+                    self.assertTrue(math.isfinite(float(metrics[key])), f"{key} not finite for {width}x{height}")
+                for coord in metrics["saliency_centroid"]:
+                    self.assertTrue(math.isfinite(float(coord)))
+
+                res = plug.run(ScreenSample("tiny", "tiny", (width, height), p, p), ctx)
+                self.assertEqual(res.verdict, "SKIP", f"Expected SKIP for {width}x{height}, got {res}")
+                self.assertTrue(any(f"{width}x{height}" in f for f in res.findings), res.findings)
+
+            # 3x3 is the exact minimum non-degenerate boundary and must score normally.
+            p3 = Path(td) / "boundary_3x3.png"
+            arr3 = np.zeros((3, 3, 3), dtype=np.uint8)
+            arr3[:, 2] = 255  # strong horizontal gradient across center pixel
+            Image.fromarray(arr3).save(p3, format="PNG")
+            with warnings.catch_warnings(record=True) as caught3:
+                warnings.simplefilter("always")
+                m3 = compute_pixel_metrics(p3)
+            self.assertEqual(caught3, [])
+            self.assertNotIn("degenerate", m3)
+            self.assertEqual(m3["edge_density"], 1.0)
+            self.assertTrue(math.isfinite(float(m3["mean_grad"])))
+            self.assertEqual(plug.run(ScreenSample("b3", "b3", (3, 3), p3, p3), ctx).verdict, "ABSTAIN")
 
     def test_tier3_abstention_policy(self):
         self.assertEqual(classify_verdict(0.70, 0.65, "none"), "PASS")

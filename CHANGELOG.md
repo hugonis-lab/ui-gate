@@ -26,3 +26,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Clipped interactive bounding rects by scroll-overflow ancestors to avoid offscreen false positives.
 - Made interactive overlap detection hit-test aware for intentional overlays.
+- Guarded Tier-2 `compute_pixel_metrics` against sub-3x3 images, returning finite zeroed metrics with explicit `SKIP` verdicts instead of `NaN`/empty-slice crashes or misleading `PASS`.
