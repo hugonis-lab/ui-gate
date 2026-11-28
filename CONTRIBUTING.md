@@ -32,7 +32,7 @@ Review [`.env.example`](.env.example) to configure `UI_GATE_CHROMIUM_BIN`, Tier-
 
 ## Running Tests and Audits
 
-Run the full unit and Tier-1 Chromium test suite with fail-closed Chromium gating (matching the `test` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Run the full unit and Tier-1 Chromium test suite with fail-closed Chromium gating (matching the `test` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and `verify` in [`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml)):
 
 ```bash
 UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 python3 -m unittest discover -s tests -v

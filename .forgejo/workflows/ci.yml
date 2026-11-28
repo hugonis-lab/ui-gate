@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: self-hosted
+    steps:
+      - name: Checkout repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER_URL="${FORGEJO_RUNNER_LOCAL_URL:-${GITHUB_SERVER_URL}}"
+          SERVER_URL="${SERVER_URL%/}"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git remote add origin "${SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER="Authorization: Basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+          if git -c "http.extraHeader=${AUTH_HEADER}" fetch --depth 1 origin "${GITHUB_SHA}" 2>/dev/null; then
+            git checkout -q --detach FETCH_HEAD
+          else
+            git -c "http.extraHeader=${AUTH_HEADER}" fetch --depth 1 origin "${GITHUB_REF}"
+            git checkout -q --detach "${GITHUB_SHA}"
+          fi
+          git log -1 --oneline
+
+      - name: Run unit and Tier-1 Chromium gate tests
+        shell: bash
+        env:
+          UI_GATE_REQUIRE_CHROMIUM: "1"
+          UI_GATE_SKIP_SUMMARY: "1"
+        run: |
+          set -euo pipefail
+          python3 --version
+          BIN="${UI_GATE_CHROMIUM_BIN:-${CHROMIUM_BIN:-$(command -v chromium || command -v chromium-browser || command -v google-chrome || command -v google-chrome-stable || true)}}"
+          if [ -z "$BIN" ]; then
+            echo "No Chromium or Chrome binary found on runner" >&2
+            exit 1
+          fi
+          echo "Detected Chromium binary: ${BIN}"
+          "$BIN" --version || true
+          UI_GATE_CHROMIUM_BIN="$BIN" python3 -m unittest discover -s tests -v
+
+      - name: Run Flide engine tests when torch and triton are available
+        shell: bash
+        env:
+          UI_GATE_REQUIRE_FLIDE_DEPS: "1"
+          UI_GATE_SKIP_SUMMARY: "1"
+        run: |
+          set -euo pipefail
+          if python3 -c 'import torch, triton; print(f"torch={torch.__version__} triton={triton.__version__} cuda={torch.cuda.is_available()}")' 2>/dev/null; then
+            python3 -m unittest discover -s tests -p "test_flide*.py" -v
+          else
+            echo "Skipping fail-closed flide-engine suite: torch/triton not installed on this self-hosted runner (minimal-install flide contract checks already ran above)."
+          fi
+
+      - name: Verify CLI entrypoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m ui_gate.cli --help >/dev/null
+          ./bin/ui-gate --help >/dev/null
+
+      - name: Run repo-guard strict hygiene audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v repo-guard >/dev/null 2>&1; then
+            repo-guard audit-repo --strict .
+          else
+            SERVER_URL="${FORGEJO_RUNNER_LOCAL_URL:-${GITHUB_SERVER_URL}}"
+            SERVER_URL="${SERVER_URL%/}"
+            TMP_RG="$(mktemp -d)"
+            trap 'rm -rf -- "$TMP_RG"' EXIT
+            git clone -q --depth 1 "${SERVER_URL}/${GITHUB_REPOSITORY_OWNER}/repo-guard.git" "$TMP_RG"
+            python3 "$TMP_RG/bin/repo-guard" audit-repo --strict .
+          fi
