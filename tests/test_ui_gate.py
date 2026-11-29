@@ -128,7 +128,6 @@ class TestUiGate(unittest.TestCase):
             self.assertEqual(res_emoji.verdict, "FAIL")
             self.assertTrue(any("U+1F680" in f and "emoji" in f.lower() for f in res_emoji.findings))
 
-            # Explicit config opt-out allows emojis only when UI_GATE_ALLOW_EMOJIS=1.
             ctx_allow = GateContext(config=GateConfig(allow_emojis=True))
             self.assertEqual(plug.run(s_emoji, ctx_allow).verdict, "PASS")
 
@@ -202,7 +201,6 @@ class TestUiGate(unittest.TestCase):
                     settle_s=0.3,
                 )
                 dirty_m = dirty_samples[0].dom_metrics
-                # Catches title, aria-hidden span, CSS ::before, placeholder, title attr, and div text
                 self.assertGreaterEqual(dirty_m.get("emojiCount", 0), 5, dirty_m)
                 sources = {item.get("source") for item in (dirty_m.get("emojiSample") or [])}
                 self.assertIn("document.title", sources)
@@ -266,13 +264,11 @@ class TestUiGate(unittest.TestCase):
             sample = ScreenSample("home", "home", (390, 844), p, p, {"docOverflowX": 0, "overlapCount": 0, "clippedCount": 0, "sub24Count": 0, "lowApcaCount": 0})
             report = run_pipeline([sample], reg, ctx, target_url="http://localhost:3000")
             self.assertEqual(sample.tier_results["tier3_systemone"].verdict, "ABSTAIN")
-            # Because Tier 3 abstained, Tier 4 must escalate automatically even in fast mode!
             self.assertEqual(len(vlm_calls), 1)
             self.assertEqual(sample.tier_results["tier4_vlm"].verdict, "PASS")
             self.assertEqual(report.overall_verdict, "ABSTAIN")
 
     def test_tier4_position_swapped_pairwise(self):
-        # Always picks whichever image is AFTER (pass 1 -> B, pass 2 -> A)
         call_n = {"n": 0}
 
         def mock_vlm(_path, _body):
@@ -318,7 +314,6 @@ class TestUiGate(unittest.TestCase):
             self.assertIn("make build", txt)
             self.assertIn("ui-gate run", txt)
 
-            # Refuses overwrite without --force
             rc_dup = cli_main(["init-ci", "--target", "forgejo", "--dir", str(root)])
             self.assertEqual(rc_dup, 1)
 
@@ -340,7 +335,6 @@ class TestUiGate(unittest.TestCase):
 
     def test_tier1_dom_probe_builders_and_apca_edge_cases(self):
         """Always-on fallback Tier-1 DOM/APCA checks (runs even without Chromium)."""
-        # Verify APCA edge cases: identity, light-on-dark vs dark-on-light polarity, soft-clamp
         self.assertEqual(apca_lc((120, 120, 120), (120, 120, 120)), 0.0)
         self.assertEqual(apca_lc((0, 0, 0), (1, 1, 1)), 0.0)
         dark_on_light = apca_lc((15, 23, 42), (248, 250, 252))
@@ -348,7 +342,6 @@ class TestUiGate(unittest.TestCase):
         self.assertGreater(dark_on_light, 90.0)
         self.assertGreater(light_on_dark, 90.0)
 
-        # Verify DOM probe JS embeds custom thresholds and required check hooks
         js = build_tier1_dom_probe_js(
             emoji_ignore_selector=".user-msg",
             min_apca_body_lc=62,
@@ -377,7 +370,6 @@ class TestUiGate(unittest.TestCase):
         self.assertIn('const emojiIgnoreSelector = "[data-user=\\"1\\"]";', emoji_js)
         self.assertIn("scanUiEmojis", emoji_js)
 
-        # Empty dom_metrics must return explicit SKIP, never silent PASS
         with TemporaryDirectory() as td:
             p = _make_png(Path(td) / "s.png")
             res_empty = Tier1DomPlugin().run(ScreenSample("e", "e", (390, 844), p, p, {}), GateContext(config=GateConfig()))
@@ -385,7 +377,6 @@ class TestUiGate(unittest.TestCase):
             self.assertTrue(any("No DOM metrics captured" in f for f in res_empty.findings))
 
     def test_tier1_console_error_gate(self):
-        # Deterministic unit verdict on consoleErrorCount (never skipped when Chromium is absent)
         with TemporaryDirectory() as td:
             p = _make_png(Path(td) / "s.png")
             plugin = Tier1DomPlugin()
@@ -403,7 +394,6 @@ class TestUiGate(unittest.TestCase):
             self.assertEqual(res.verdict, "FAIL")
             self.assertTrue(any("console/page error" in f and "ReferenceError: boom" in f for f in res.findings))
 
-            # Allowed threshold honors config
             res_ok = plugin.run(bad, GateContext(config=GateConfig(max_console_errors=1)))
             self.assertEqual(res_ok.verdict, "PASS")
 
@@ -411,7 +401,6 @@ class TestUiGate(unittest.TestCase):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from ui_gate.capture import capture_screens
 
-        # Live headless Chromium capture verifies real console.error & uncaught exception capture
         cfg = GateConfig()
         require_chromium(self, cfg, category="tier1-dom-cdp")
 
@@ -563,7 +552,6 @@ class TestUiGate(unittest.TestCase):
         require_chromium(self, cfg, category="tier1-dom-cdp")
 
         pages = {
-            # 1. Vertical clipping TRUE POSITIVE vs intentional ellipsis & sr-only TRUE NEGATIVE
             "/vclip-bad": """<!doctype html><html><head><style>
                 body { margin: 0; padding: 16px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
                 .clipped-box { width: 220px; height: 22px; overflow-y: hidden; background: #162033; padding: 4px; }
@@ -580,7 +568,6 @@ class TestUiGate(unittest.TestCase):
                 <div class="clamp-row">Intentional CSS line-clamp preview line that wraps onto additional clamped lines cleanly.</div>
                 <span class="sr-only">Screen reader only hidden label with lots of text that must not false-trigger clipping</span>
             </body></html>""",
-            # 2. Flex-shrink collapse TRUE POSITIVE vs flex-shrink: 0 TRUE NEGATIVE
             "/flex-bad": """<!doctype html><html><head><style>
                 body { margin: 0; padding: 16px; background: #0c1220; color: #eef4ff; font: 14px/1.35 sans-serif; }
                 .list { display: flex; flex-direction: column; height: 120px; width: 320px; overflow-y: auto; gap: 6px; background: #11192a; padding: 8px; }
@@ -595,7 +582,6 @@ class TestUiGate(unittest.TestCase):
             </style></head><body><div class="list">"""
             + "".join(f'<div class="row"><strong>Session Row {i}</strong><span>Subtitle line {i} stays intact</span></div>' for i in range(8))
             + "</div></body></html>",
-            # 3. Modal bleed-through TRUE POSITIVE vs opaque modal + backdrop TRUE NEGATIVE
             "/modal-bad": """<!doctype html><html><head><style>
                 body { margin: 0; padding: 24px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
                 .modal { position: fixed; top: 80px; left: 80px; width: 320px; padding: 16px; background: rgba(15, 22, 36, 0.55); opacity: 0.82; border-radius: 12px; }
@@ -622,7 +608,6 @@ class TestUiGate(unittest.TestCase):
                     </div>
                 </div>
             </body></html>""",
-            # 4. Interactive state sweep (clean default -> Cmd/Ctrl+K broken drawer -> Esc -> clean tab)
             "/sweep": """<!doctype html><html><head><style>
                 body { margin: 0; padding: 20px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
                 .hidden { display: none !important; }
@@ -677,7 +662,6 @@ class TestUiGate(unittest.TestCase):
             with TemporaryDirectory() as td:
                 root = Path(td)
 
-                # Vertical clip: bad fails, ellipsis+sr-only passes
                 s_bad = capture_screens(f"{base_url}/vclip-bad", root / "vb", cfg, [(640, 480, False)], settle_s=0.2)[0]
                 self.assertGreaterEqual(s_bad.dom_metrics.get("verticalClippedCount", 0), 1, s_bad.dom_metrics)
                 self.assertEqual(plug.run(s_bad, ctx).verdict, "FAIL")
@@ -686,7 +670,6 @@ class TestUiGate(unittest.TestCase):
                 self.assertEqual(s_ell.dom_metrics.get("verticalClippedCount", 0), 0, s_ell.dom_metrics)
                 self.assertEqual(plug.run(s_ell, ctx).verdict, "PASS")
 
-                # Flex-shrink collapse: bad fails, flex-shrink:0 passes
                 s_fbad = capture_screens(f"{base_url}/flex-bad", root / "fb", cfg, [(640, 480, False)], settle_s=0.2)[0]
                 self.assertGreaterEqual(s_fbad.dom_metrics.get("flexShrinkCount", 0), 1, s_fbad.dom_metrics)
                 self.assertEqual(plug.run(s_fbad, ctx).verdict, "FAIL")
@@ -696,7 +679,6 @@ class TestUiGate(unittest.TestCase):
                 self.assertEqual(s_fok.dom_metrics.get("verticalClippedCount", 0), 0, s_fok.dom_metrics)
                 self.assertEqual(plug.run(s_fok, ctx).verdict, "PASS")
 
-                # Modal bleed-through: bad fails (opacity + bgAlpha + missing backdrop + modal APCA), opaque passes
                 s_mbad = capture_screens(f"{base_url}/modal-bad", root / "mb", cfg, [(640, 480, False)], settle_s=0.2)[0]
                 self.assertGreaterEqual(s_mbad.dom_metrics.get("modalIssueCount", 0), 1, s_mbad.dom_metrics)
                 self.assertGreaterEqual(s_mbad.dom_metrics.get("modalLowApcaCount", 0), 1, s_mbad.dom_metrics)
@@ -708,7 +690,6 @@ class TestUiGate(unittest.TestCase):
                 self.assertEqual(s_mok.dom_metrics.get("modalLowApcaCount", 0), 0, s_mok.dom_metrics)
                 self.assertEqual(plug.run(s_mok, ctx).verdict, "PASS")
 
-                # Interactive state sweep + pipeline aggregation
                 sweep_cfg = StateSweepConfig.from_obj({
                     "include_default": True,
                     "states": [
@@ -822,7 +803,6 @@ class TestUiGate(unittest.TestCase):
             with TemporaryDirectory() as td:
                 root = Path(td)
 
-                # 1. Opaque slide-over drawer + scrim over underlying header/footer buttons
                 drawer_samples = capture_screens(
                     f"{base_url}/drawer", root / "drawer", cfg, [(1280, 800, False)], settle_s=0.3,
                 )
@@ -836,7 +816,6 @@ class TestUiGate(unittest.TestCase):
                     f"drawer: expected 0 overlaps, got {drawer_m.get('overlapCount')}: {drawer_m.get('overlaps')}",
                 )
 
-                # 2. Modal + backdrop scrim over underlying header buttons
                 modal_samples = capture_screens(
                     f"{base_url}/modal", root / "modal", cfg, [(1280, 800, False)], settle_s=0.3,
                 )
@@ -846,7 +825,6 @@ class TestUiGate(unittest.TestCase):
                     f"modal: expected 0 overlaps, got {modal_m.get('overlapCount')}: {modal_m.get('overlaps')}",
                 )
 
-                # 3. Two unoccluded same-layer buttons partially overlapping -> must still fail
                 overlap_samples = capture_screens(
                     f"{base_url}/overlap", root / "overlap", cfg, [(1280, 800, False)], settle_s=0.3,
                 )
@@ -885,7 +863,6 @@ class TestUiGate(unittest.TestCase):
                 (1280, 800, False),
             ],
         )
-        # Deduplicates overlapping presets and explicit dimensions in order
         self.assertEqual(
             parse_viewports("foldable,374x844,tablet-portrait,820x1180"),
             [(374, 844, True), (820, 1180, True)],
@@ -984,10 +961,6 @@ class TestUiGate(unittest.TestCase):
             </div>
         </body></html>"""
 
-        # Clean on 1280px desktop, but breaks on foldable (374px) and narrow tablet widths:
-        # 1) #wide-strip overflows 374px viewport horizontally
-        # 2) #vclip-summary clips vertically inside overflow:hidden
-        # 3) #flex-crushed-btn flex-shrinks horizontally below its text width in a constrained flex row
         broken_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
             * { box-sizing: border-box; }
             body { margin: 0; padding: 12px; background: #0c1220; color: #eef4ff; font: 15px/1.4 sans-serif; }
@@ -1062,7 +1035,6 @@ class TestUiGate(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
-
 
 
 if __name__ == "__main__":

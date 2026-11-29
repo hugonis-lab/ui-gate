@@ -10,7 +10,6 @@ def sanitize_mermaid_text(text: str, max_len: int = 72) -> str:
     """Sanitize arbitrary UI/step text so it is always safe inside Mermaid labels & notes."""
     cleaned = redact_urls_in_text(text or "")
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    # Remove HTML-like tags and Mermaid syntax-breaking tokens
     cleaned = re.sub(r"<[^>]*>", "", cleaned)
     for bad, rep in (
         ('"', "'"),
@@ -154,7 +153,6 @@ def render_state_diagram_mermaid(report: FlowReport) -> str:
         elif prev_sid != target_sid:
             transitions.append(f"    {prev_sid} --> {target_sid}: {edge_lbl}")
         else:
-            # Record meaningful in-state interactions (e.g. type / clear / press / assert)
             if step.action in ("type", "press", "click", "set_offline"):
                 transitions.append(f"    {target_sid} --> {target_sid}: {sanitize_mermaid_text(step.label, max_len=32)} ({step.delta_ms:.0f}ms)")
         prev_sid = target_sid

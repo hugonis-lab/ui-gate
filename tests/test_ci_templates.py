@@ -20,7 +20,6 @@ class TestRenderCiTemplate(unittest.TestCase):
                 self.assertIsInstance(rel, Path)
                 self.assertEqual(rel, Path(f".{target}/workflows/ui-gate.yaml"))
 
-                # All placeholders must be substituted with default values.
                 self.assertNotIn("__BUILD_CMD__", body)
                 self.assertNotIn("__SERVE_CMD__", body)
                 self.assertNotIn("__TARGET_URL__", body)
@@ -34,7 +33,6 @@ class TestRenderCiTemplate(unittest.TestCase):
                 self.assertIn('curl -sf "http://127.0.0.1:4173/"', body)
                 self.assertIn('ui-gate run "http://127.0.0.1:4173/"', body)
 
-                # Portable workflow structure and expressions remain intact.
                 self.assertIn("${{ vars.UI_GATE_VIEWPORTS", body)
                 self.assertIn("${{ secrets.UI_GATE_VLM_API_KEY", body)
                 self.assertIn("--merge-gate", body)
@@ -67,7 +65,6 @@ class TestRenderCiTemplate(unittest.TestCase):
                 self.assertEqual(rel, Path(f".{target}/workflows/ui-gate.yaml"))
                 self.assertEqual(body, expected_body)
 
-                # No placeholder tokens or defaults leak through.
                 self.assertNotIn("__BUILD_CMD__", body)
                 self.assertNotIn("__SERVE_CMD__", body)
                 self.assertNotIn("__TARGET_URL__", body)
@@ -75,7 +72,6 @@ class TestRenderCiTemplate(unittest.TestCase):
                 self.assertNotIn("npx vite preview", body)
                 self.assertNotIn("http://127.0.0.1:4173/", body)
 
-                # Exact substitution counts.
                 self.assertEqual(body.count(custom_build), 1)
                 self.assertEqual(body.count(custom_serve), 1)
                 self.assertEqual(body.count(f'"{custom_url}"'), 2)
@@ -91,7 +87,6 @@ class TestRenderCiTemplate(unittest.TestCase):
         self.assertIn('ui-gate run "${UI_GATE_URL}"', body)
         self.assertIn("--merge-gate", body)
 
-        # Custom build/serve/url kwargs do not modify the verbatim hook template.
         rel_custom, body_custom = render_ci_template(
             "hook",
             build_cmd="make custom-build",

@@ -476,7 +476,6 @@ _SLOP_PROBE_TEMPLATE = r"""
       const inViewport = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
       const lbl = labelOf(el);
 
-      // 1. Direct visible text checks (AI slop copy, placeholder/JSON leaks, font families, crushed line-height)
       const directChunks = [];
       for (const node of el.childNodes) {
         if (node.nodeType === 3) {
@@ -539,14 +538,12 @@ _SLOP_PROBE_TEMPLATE = r"""
         }
       }
 
-      // 2. Gradient-clipped text (classic rainbow AI heading slop)
       const bgClip = (s.backgroundClip || s.webkitBackgroundClip || '').toLowerCase();
       const bgImg = (s.backgroundImage || '').toLowerCase();
       if (bgClip.includes('text') && bgImg.includes('gradient(') && (el.textContent || '').trim().length > 0) {
         gradientTextEls.push({ el: lbl, bg: bgImg.slice(0, 72) });
       }
 
-      // 3. Large saturated neon glow box-shadow (skip focused element ring)
       if (el !== document.activeElement) {
         const glow = hasNeonGlowShadow(s.boxShadow);
         if (glow) {
@@ -554,14 +551,12 @@ _SLOP_PROBE_TEMPLATE = r"""
         }
       }
 
-      // 4. Non-modal glassmorphism soup (backdrop-filter: blur(...) scattered across cards)
       const bf = (s.backdropFilter || s.webkitBackdropFilter || '').trim();
       const blurMatch = bf.match(/blur\(\s*([\d.]+)px\s*\)/i);
       if (blurMatch && parseFloat(blurMatch[1]) >= 4 && !isDialogOrBackdrop(el) && r.width >= 60 && r.height >= 28) {
         glassSurfaceEls.push({ el: lbl, blurPx: parseFloat(blurMatch[1]) });
       }
 
-      // 5. Card-in-card-in-card nested bordered boxitis
       if (isVisibleBorderedBox(el, s, r)) {
         const depth = computeBoxDepth(el);
         if (depth > maxNestedBoxDepth) {
@@ -570,7 +565,6 @@ _SLOP_PROBE_TEMPLATE = r"""
         }
       }
 
-      // 6. Decorative pill/badge wall clustering (non-interactive pill badges inside one parent)
       if (
         inViewport &&
         BADGE_TAGS.has(el.tagName) &&
@@ -642,7 +636,6 @@ _SLOP_PROBE_TEMPLATE = r"""
     );
   }
 
-  // 7. Non-composited layout-thrashing animations via Web Animations API
   const nonCompositedAnims = [];
   if (typeof document.getAnimations === 'function') {
     try {
@@ -711,7 +704,6 @@ def evaluate_perf_budgets(
     state_lbl = str(dom_metrics.get("stateName") or "").strip()
     state_prefix = f"State '{state_lbl}' " if state_lbl else ""
 
-    # --- UI-T1-CLS ---
     has_cls = "clsTotal" in dom_metrics or "clsDelta" in dom_metrics
     cls_verdict = "SKIP"
     if has_cls:
@@ -743,7 +735,6 @@ def evaluate_perf_budgets(
         if cls_fail:
             hard_fail = True
 
-    # --- UI-T1-LATENCY ---
     has_latency = any(
         dom_metrics.get(k) is not None
         for k in ("navLatencyMs", "loadEventMs", "fcpMs", "stateActionMs")

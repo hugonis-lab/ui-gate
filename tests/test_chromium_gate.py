@@ -109,7 +109,6 @@ class TestChromiumGate(unittest.TestCase):
         self.assertEqual(recorded[0].category, "tier1-runtime-cdp")
         self.assertEqual(recorded[0].chromium_bin, "/nonexistent/chromium-test-bin")
 
-        # Duplicate recording for same test+category is deduplicated
         with mock.patch.dict(os.environ, {"UI_GATE_REQUIRE_CHROMIUM": ""}, clear=False):
             with self.assertRaises(unittest.SkipTest):
                 require_chromium(case, cfg, category="tier1-runtime-cdp")
@@ -132,7 +131,6 @@ class TestChromiumGate(unittest.TestCase):
         self.assertEqual(recorded_failures[0].category, "tier1-runtime-cdp")
         self.assertEqual(recorded_failures[0].chromium_bin, "/nonexistent/chromium-test-bin")
 
-        # Duplicate failure recording for same test+category is deduplicated
         with mock.patch.dict(os.environ, {"UI_GATE_REQUIRE_CHROMIUM": "1"}, clear=False):
             with self.assertRaises(AssertionError):
                 require_chromium(case, cfg, category="tier1-runtime-cdp")
@@ -155,7 +153,6 @@ class TestChromiumGate(unittest.TestCase):
         self.assertIn("tier1-dom-cdp (1): test_c", summary)
         self.assertIn("UI_GATE_REQUIRE_CHROMIUM=1", summary)
         self.assertIn("Fallback unit-level Tier-1", summary)
-        # Guarantee zero non-ASCII / emoji characters in summary output
         self.assertTrue(summary.isascii(), summary)
 
         buf = io.StringIO()
@@ -210,7 +207,6 @@ class TestChromiumGate(unittest.TestCase):
             self.assertIn("FAIL SUMMARY: 2 Chromium-dependent test(s) failed closed", md)
             self.assertTrue(md.isascii(), md)
 
-            # Unconfigured or empty summary writes cleanly return False
             self.assertFalse(write_github_step_summary("", summary_path=step_summary))
             self.assertFalse(write_github_step_summary(summary, summary_path=""))
 

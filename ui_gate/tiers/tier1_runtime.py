@@ -86,19 +86,16 @@ class RuntimeChecksConfig:
     """Generic configuration for Tier-1 CDP runtime stability invariants."""
 
     rules: tuple[str, ...] = ()
-    # UI-T1-SCROLL-STABILITY
     scroll_tolerance_px: float = 2.0
     scroll_target_px: int = 300
     poll_ticks: int = 2
     poll_tick_ms: int = 350
     poll_trigger_expr: str = ""
     poll_trigger_click: str = ""
-    # UI-T1-DOM-CHURN
     dom_churn_ticks: int = 1
     dom_churn_root: str = ""
     dom_churn_ignore_selector: str = ""
     max_dom_churn: int = 0
-    # UI-T1-EVENT-IDEMPOTENCY
     paste_selector: str = ""
     attachment_selector: str = ""
     paste_cleanup_expr: str = ""
@@ -706,7 +703,6 @@ def build_scroll_stability_probe_js(cfg: RuntimeChecksConfig) -> str:
     document.querySelectorAll('[role="dialog"], dialog[open], .modal, .drawer, [aria-modal="true"]')
   ).filter((el) => isRenderedElement(el));
 
-  // 1. Discover every visible scrollable container/modal
   const scrollCandidates = [];
   const seenScroll = new Set();
   const tryAddScrollable = (el, isDocScroller = false) => {
@@ -747,7 +743,6 @@ def build_scroll_stability_probe_js(cfg: RuntimeChecksConfig) -> str:
     }
   }
 
-  // 2. Discover visible <details> elements
   const detailsRecords = [];
   if (document.body) {
     for (const d of document.body.querySelectorAll('details')) {
@@ -765,7 +760,6 @@ def build_scroll_stability_probe_js(cfg: RuntimeChecksConfig) -> str:
     }
   }
 
-  // 3. Discover best visible editable input (preferring one inside an active modal)
   const INPUT_SEL = 'textarea:not([disabled]):not([readonly]), input:not([disabled]):not([readonly]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="range"]):not([type="color"])';
   let focusEl = null;
   for (const dlg of activeDialogs) {
@@ -776,7 +770,6 @@ def build_scroll_stability_probe_js(cfg: RuntimeChecksConfig) -> str:
     focusEl = Array.from(document.body.querySelectorAll(INPUT_SEL)).find((el) => isRenderedElement(el)) || null;
   }
 
-  // 4. Discover a visible selectable text node (preferring active modal or scrollable container)
   const SKIP_SEL_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON', 'SVG']);
   const findSelectableTextNode = (roots) => {
     for (const root of roots) {
@@ -944,7 +937,6 @@ def build_scroll_stability_probe_js(cfg: RuntimeChecksConfig) -> str:
       if (beforeSelectionText) selectionChecked = true;
     }
 
-    // Phase 1: Wait across pollTicks live/synthetic telemetry ticks
     for (let i = 0; i < CFG.pollTicks; i++) {
       await runPollTick(i + 1, 'scroll-stability', CFG.triggerClick, CFG.triggerExpr, CFG.tickMs);
     }
@@ -1096,7 +1088,6 @@ def build_event_idempotency_probe_js(cfg: RuntimeChecksConfig) -> str:
   const spy = window.__uiGateEventSpy || null;
   const violations = [];
 
-  // 1. Audit connected DOM elements / document / window for duplicate identical click/paste listener bindings
   const duplicateBindings = spy ? spy.findDuplicateBindings() : [];
   for (const d of duplicateBindings.slice(0, 8)) {
     violations.push({
@@ -1108,7 +1099,6 @@ def build_event_idempotency_probe_js(cfg: RuntimeChecksConfig) -> str:
     });
   }
 
-  // 2. Single synthetic paste probe (1x1 valid PNG in DataTransfer -> populates both items and files)
   const DEFAULT_ATTACH_SEL = '[data-attachment], [data-attachments] > *, .attach-thumb, .attach-item, .attachment-chip, .attachment-item, .attachment-preview';
   const attachSel = CFG.attachmentSelector || DEFAULT_ATTACH_SEL;
   const queryTopAttachments = () => {
@@ -1299,7 +1289,6 @@ def build_event_idempotency_probe_js(cfg: RuntimeChecksConfig) -> str:
     }
   }
 
-  // 3. Single synthetic click probe (explicit click_selector or opt-in [data-ui-gate-idempotency-click])
   const clickResult = {
     checked: false,
     target: '',
@@ -1463,7 +1452,6 @@ def evaluate_runtime_invariants(
     rt_map: dict[str, Any] = rt if isinstance(rt, dict) else {}
     rule_verdicts: dict[str, str] = {}
 
-    # 1. UI-T1-SCROLL-STABILITY
     scroll = rt_map.get(RULE_SCROLL_STABILITY)
     if isinstance(scroll, dict):
         scroll_viols = list(scroll.get("scrollViolations") or [])
@@ -1529,7 +1517,6 @@ def evaluate_runtime_invariants(
     else:
         rule_verdicts[RULE_SCROLL_STABILITY] = "SKIP"
 
-    # 2. UI-T1-DOM-CHURN
     churn = rt_map.get(RULE_DOM_CHURN)
     if isinstance(churn, dict):
         added = int(churn.get("addedNodes", 0) or 0)
@@ -1562,7 +1549,6 @@ def evaluate_runtime_invariants(
     else:
         rule_verdicts[RULE_DOM_CHURN] = "SKIP"
 
-    # 3. UI-T1-EVENT-IDEMPOTENCY
     idemp = rt_map.get(RULE_EVENT_IDEMPOTENCY)
     if isinstance(idemp, dict):
         viols = list(idemp.get("violations") or [])

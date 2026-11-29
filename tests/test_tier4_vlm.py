@@ -118,7 +118,6 @@ class TestStripFencesAndCallOpenAIVlm(unittest.TestCase):
             return 200, _chat_completion('```json\n{"ok": true, "score": 9}\n```')
 
         with _RecordingHTTPServer(handler) as srv:
-            # 1) Base URL without /chat/completions, with API key and reasoning effort
             cfg1 = GateConfig(
                 vlm_url=f"{srv.url}/v1/",
                 vlm_model="vision-model-x",
@@ -142,7 +141,6 @@ class TestStripFencesAndCallOpenAIVlm(unittest.TestCase):
             self.assertEqual(req1["body"]["reasoning_effort"], "medium")
             self.assertEqual(req1["body"]["messages"], [{"role": "user", "content": [{"type": "text", "text": "audit"}]}])
 
-            # 2) URL already ending in /chat/completions/ (trailing slash), no API key, no reasoning effort
             cfg2 = GateConfig(
                 vlm_url=f"{srv.url}/v1/chat/completions/",
                 vlm_model="vision-model-y",
@@ -238,7 +236,6 @@ class TestJudgePairwise(unittest.TestCase):
                     def handler(_path, _headers, _body, a1=r1_obj, a2=r2_obj, c=calls):
                         c["n"] += 1
                         payload = a1 if c["n"] == 1 else a2
-                        # Test raw non-JSON when payload only has "raw", else JSON
                         content = payload["raw"] if list(payload.keys()) == ["raw"] else json.dumps(payload)
                         return 200, _chat_completion(content)
 
@@ -254,7 +251,6 @@ class TestJudgePairwise(unittest.TestCase):
                         self.assertEqual(res["r1"], r1_obj)
                         self.assertEqual(res["r2"], r2_obj)
 
-                        # Verify exact position swap of images in requests 1 and 2
                         self.assertEqual(len(srv.requests), 2)
                         c1 = srv.requests[0]["body"]["messages"][0]["content"]
                         c2 = srv.requests[1]["body"]["messages"][0]["content"]
@@ -298,7 +294,6 @@ class TestTier4VlmPlugin(unittest.TestCase):
             p = _make_png(Path(td) / "screen.png")
             cfg = GateConfig(vlm_url=srv.url, vlm_model="signoff-vlm")
 
-            # 1) fast mode + Tier 3 PASS -> SKIP (zero HTTP calls)
             s_pass = _make_sample(p, tier_results={"tier3_systemone": TierResult("tier3_systemone", "PASS", 5.0)})
             res_skip = Tier4VlmPlugin().run(s_pass, GateContext(config=cfg, mode="fast"))
             self.assertEqual(res_skip.verdict, "SKIP")
@@ -306,12 +301,10 @@ class TestTier4VlmPlugin(unittest.TestCase):
             self.assertEqual(res_skip.findings, ["Tier 3 PASS (fast mode)"])
             self.assertEqual(len(srv.requests), 0)
 
-            # 2) signoff mode + Tier 3 PASS -> runs VLM!
             res_signoff = Tier4VlmPlugin().run(s_pass, GateContext(config=cfg, mode="signoff"))
             self.assertEqual(res_signoff.verdict, "PASS")
             self.assertEqual(len(srv.requests), 1)
 
-            # 3) fast mode + Tier 3 ABSTAIN / FAIL / SKIP / absent -> runs VLM!
             for label, t3_res in (
                 ("abstain", TierResult("tier3_systemone", "ABSTAIN", 5.0)),
                 ("fail", TierResult("tier3_systemone", "FAIL", 5.0)),
@@ -441,7 +434,6 @@ class TestTier4VlmPlugin(unittest.TestCase):
                     self.assertEqual(res.metrics["score_10"], exp_score)
                     self.assertEqual(res.metrics["strengths"], exp_strengths)
                     self.assertEqual(res.findings, exp_findings)
-                    # Missing tier1/tier3 serialize as empty JSON objects in prompt
                     prompt_text = srv.requests[0]["body"]["messages"][0]["content"][0]["text"]
                     self.assertIn("Tier-1 deterministic DOM telemetry: {}", prompt_text)
                     self.assertIn("Tier-3 System-One calibrated probabilities: {}", prompt_text)

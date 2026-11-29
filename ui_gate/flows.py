@@ -669,7 +669,6 @@ def select_keyframes(steps: list[FlowStepResult], max_frames: int = 6) -> list[F
         if s.status == "FAIL" and len(chosen_idx) < max_frames:
             chosen_idx.add(i)
 
-    # Fill remaining slots evenly across the timeline
     remaining = max_frames - len(chosen_idx)
     if remaining > 0:
         step_span = (len(with_shots) - 1) / (max_frames - 1)
@@ -883,7 +882,6 @@ async def _run_flow_async(
     vp_name = (viewport_override or spec.viewport or "desktop").strip()
     vw, vh, is_mobile = resolve_viewport(vp_name)
 
-    # Determine initial target URL for metadata (redacted!)
     raw_first_url = url_override or spec.url
     if not raw_first_url:
         for st in spec.steps:
@@ -1155,7 +1153,6 @@ async def _run_flow_async(
                         )
                         if not loc or not loc.get("found"):
                             raise RuntimeError(f"Element not found for click: {step.selector}")
-                        # Measure click-to-paint latency cleanly from input dispatch
                         step_t0 = time.perf_counter()
                         if loc.get("visible"):
                             cx, cy = float(loc["x"]), float(loc["y"])

@@ -186,7 +186,6 @@ class TestFlows(unittest.TestCase):
         self.assertEqual(spec.name, "checkout-smoke")
         self.assertEqual(spec.max_cls, 0.08)
         self.assertEqual(len(spec.steps), 10)
-        # Click defaults to 100ms budget unless overridden
         self.assertEqual(spec.steps[1].budget_ms, 100.0)
         self.assertEqual(spec.steps[2].budget_ms, 250.0)
         self.assertTrue(spec.steps[9].should_capture)
@@ -404,16 +403,13 @@ class TestFlows(unittest.TestCase):
                 self.assertEqual(payload["state"]["keyframes"][3]["image"], "<image:4>")
                 self.assertEqual(set(payload["questions"].keys()), set(FLOW_SYSTEMONE_QUESTIONS.keys()))
 
-            # Graceful SKIP when server rejects multi-image payload
             with _MockHTTPServer(mock_reject) as bad_url:
                 res_rej = evaluate_flow_systemone(rep, GateConfig(systemone_url=bad_url))
                 self.assertEqual(res_rej.verdict, "SKIP")
 
-            # Graceful SKIP when endpoint is unreachable
             res_off = evaluate_flow_systemone(rep, GateConfig(systemone_url="http://127.0.0.1:1", systemone_timeout_s=1.0))
             self.assertEqual(res_off.verdict, "SKIP")
 
-            # Graceful SKIP when unset
             res_unset = evaluate_flow_systemone(rep, GateConfig(systemone_url=""))
             self.assertEqual(res_unset.verdict, "SKIP")
 

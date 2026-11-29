@@ -92,13 +92,11 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
         self.assertEqual(parse_required_states("skeleton,offline,custom-drawer"), ("loading", "error", "custom-drawer"))
 
     def test_evaluate_perf_budgets_cls_and_latency(self):
-        # Absent metrics -> SKIP
         fail, findings, rules = evaluate_perf_budgets({"docOverflowX": 0})
         self.assertFalse(fail)
         self.assertEqual(findings, [])
         self.assertEqual(rules, {RULE_CLS: "SKIP", RULE_LATENCY: "SKIP"})
 
-        # Passing budgets
         fail_ok, findings_ok, rules_ok = evaluate_perf_budgets(
             {
                 "stateName": "dense",
@@ -118,7 +116,6 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
         self.assertEqual(findings_ok, [])
         self.assertEqual(rules_ok, {RULE_CLS: "PASS", RULE_LATENCY: "PASS"})
 
-        # Breached CLS total, CLS delta, load, FCP, and per-state action budget
         fail_bad, findings_bad, rules_bad = evaluate_perf_budgets(
             {
                 "stateName": "streaming",
@@ -172,7 +169,6 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
         self.assertIn("gradient_text@h1.hero", findings[0])
         self.assertIn("neon_glow@div.card", findings[0])
 
-        # Disabled via config opt-out
         fail_off, _, v_off = evaluate_slop_metrics({"slopChecked": True, "slopFlagCount": 3}, enabled=False)
         self.assertFalse(fail_off)
         self.assertEqual(v_off, "SKIP")
@@ -203,7 +199,6 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
                 "slopFlags": [],
             }
 
-            # 1. Full 5-state sweep across 2 viewports passes
             full_samples = []
             for vp in ((374, 844), (1280, 800)):
                 for st in CANONICAL_FIVE_STATES:
@@ -227,14 +222,12 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
             self.assertEqual(d_ok["guardrail_rules"][RULE_LATENCY], "PASS")
             self.assertEqual(d_ok["guardrail_rules"][RULE_SLOP], "PASS")
 
-            # 2. Missing 'streaming' and 'error' on mobile fails closed and names missing states
             partial_samples = [s for s in full_samples if not (s.viewport == (374, 844) and s.dom_metrics["uiState"] in ("streaming", "error"))]
             rep_miss = run_pipeline(partial_samples, reg, ctx_5, target_url="http://127.0.0.1:4173/")
             self.assertEqual(rep_miss.overall_verdict, "FAIL")
             self.assertEqual(rep_miss.state_coverage["missing"], ["streaming", "error"])
             self.assertTrue(any("374x844" in f and "streaming" in f and "error" in f for f in rep_miss.findings))
 
-            # 3. Failing 'dense' state names the exact budget breach
             broken_samples = []
             for s in full_samples:
                 m = dict(s.dom_metrics)
@@ -250,7 +243,6 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
                 rep_fail.findings,
             )
 
-            # 4. Strict merge-gate rejects ABSTAIN verdicts
             abstain_sample = ScreenSample("ab", "ab", (374, 844), p, p, {**clean_m, "sub24Count": 1})
             rep_ab = run_pipeline([abstain_sample], reg, GateContext(config=GateConfig(), strict=True))
             self.assertEqual(rep_ab.overall_verdict, "FAIL")
@@ -287,7 +279,6 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
         self.assertEqual(v_ok, "PASS")
         self.assertEqual(f_ok, [])
 
-        # Missing 2 states + overflow + slop fails
         bad_steps = steps[:3]
         bad_steps[1].overflow_x_px = 42
         bad_steps[2].slop_flag_count = 1
@@ -312,7 +303,6 @@ class TestMergeGuardrailsUnit(unittest.TestCase):
         cov = evaluate_flow_state_coverage(bad_steps, CANONICAL_FIVE_STATES)
         self.assertEqual(cov["missing"], ["error", "dense"])
 
-        # CLI argument parsing for run, flow, and init-ci
         parser = build_parser()
         ns_run = parser.parse_args([
             "run", "http://127.0.0.1:4173/",
@@ -438,7 +428,6 @@ class TestMergeGuardrailsLiveChromium(unittest.TestCase):
             self.assertTrue(any(RULE_LATENCY in f for f in r_lat.findings), r_lat.findings)
 
     def test_live_chromium_generic_ai_slop_detector(self):
-        # Clean crafted dark-mode UI (including modal backdrop blur & <pre> JSON block) -> 0 slop flags
         clean_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
             * { box-sizing: border-box; }
             body { margin: 0; padding: 20px; background: #0c1220; color: #eef4ff; font: 15px/1.5 system-ui, sans-serif; }
@@ -463,7 +452,6 @@ class TestMergeGuardrailsLiveChromium(unittest.TestCase):
             </main>
         </body></html>"""
 
-        # Deliberate generic-AI-slop showcase hitting every deterministic detector
         slop_html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
             * { box-sizing: border-box; }
             body { margin: 0; padding: 16px; background: #090d16; color: #eef4ff; font: 15px/1.45 Arial, sans-serif; }
@@ -611,7 +599,6 @@ class TestMergeGuardrailsLiveChromium(unittest.TestCase):
             reg = TierRegistry().register(Tier1DomPlugin())
             vps = parse_viewports("fold-cover,desktop")
 
-            # 1. Clean 5-state sweep passes on both foldable & desktop
             ok_samples = capture_screens(
                 f"{base_url}/app", root / "ok", self.cfg, vps, state_sweep=sweep_cfg, settle_s=0.25,
             )
@@ -621,7 +608,6 @@ class TestMergeGuardrailsLiveChromium(unittest.TestCase):
             self.assertEqual(rep_ok.state_coverage["verdict"], "PASS")
             self.assertEqual(rep_ok.state_coverage["covered"], list(CANONICAL_FIVE_STATES))
 
-            # 2. Broken dense state fails and names exact state & offender element
             bad_samples = capture_screens(
                 f"{base_url}/app?break_dense=1", root / "bad", self.cfg, parse_viewports("fold-cover"), state_sweep=sweep_cfg, settle_s=0.25,
             )
@@ -633,7 +619,6 @@ class TestMergeGuardrailsLiveChromium(unittest.TestCase):
                 rep_bad.findings,
             )
 
-            # 3. End-to-end 5-state UX flow passes cleanly with overflow/slop/CLS/5-state coverage
             flow_spec = FlowSpec.from_dict({
                 "name": "five-state-merge-gate",
                 "viewport": "fold-cover",

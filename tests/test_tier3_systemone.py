@@ -148,24 +148,18 @@ class TestTier3ConstantsAndClassifyVerdict(unittest.TestCase):
         self.assertEqual(len(score_q["criteria"]), 5)
 
     def test_classify_verdict_default_boundaries(self):
-        # Exact PASS threshold boundary
         self.assertEqual(classify_verdict(0.62, 0.55, "none"), "PASS")
         self.assertEqual(classify_verdict(0.95, 0.90, "none"), "PASS")
 
-        # Mean meets pass threshold, but ship_ready is just below pass_ship -> ABSTAIN
         self.assertEqual(classify_verdict(0.85, 0.5499, "none"), "ABSTAIN")
 
-        # ship_ready high, but mean_noul is just below pass_mean -> ABSTAIN
         self.assertEqual(classify_verdict(0.6199, 0.95, "none"), "ABSTAIN")
 
-        # Exact fail_mean boundary is NOT fail (strictly `< fail_mean` fails) -> ABSTAIN
         self.assertEqual(classify_verdict(0.40, 0.40, "none"), "ABSTAIN")
 
-        # Below fail_mean -> FAIL even with no primary defect
         self.assertEqual(classify_verdict(0.3999, 0.90, "none"), "FAIL")
         self.assertEqual(classify_verdict(0.0, 0.0, "none"), "FAIL")
 
-        # Any non-"none" primary defect forces FAIL regardless of high noul scores
         for defect in ("contrast_clutter", "overlap_overflow", "broken_hierarchy", "emoji_chrome"):
             with self.subTest(defect=defect):
                 self.assertEqual(classify_verdict(0.99, 0.99, defect), "FAIL")
@@ -199,7 +193,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
         custom_plugin = Tier3SystemOnePlugin(questions=custom_questions)
         self.assertEqual(custom_plugin.questions, custom_questions)
 
-        # Empty mapping falls back to DEFAULT_UI_QUESTIONS
         fallback_plugin = Tier3SystemOnePlugin(questions={})
         self.assertIs(fallback_plugin.questions, DEFAULT_UI_QUESTIONS)
 
@@ -322,7 +315,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
             res = Tier3SystemOnePlugin(questions=custom_q).run(_make_sample(p), GateContext(config=cfg))
             self.assertEqual(srv.requests[0]["body"]["questions"], custom_q)
             self.assertEqual(res.verdict, "PASS")
-            # ship_ready absent -> falls back to mean_noul (0.70)
             self.assertEqual(res.metrics["mean_noul"], 0.7)
             self.assertEqual(res.metrics["ship_ready"], 0.7)
             self.assertIsNone(res.metrics["design_score"])
@@ -392,7 +384,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
             self.assertEqual(res.findings, [])
 
     def test_partial_and_empty_answers_and_zero_design_score(self):
-        # Empty answers -> mean_noul=0.0, ship_ready=0.0, design_score=None -> FAIL
         def empty_handler(_path, _headers, _body):
             return 200, {"answers": {}}
 
@@ -407,7 +398,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
             self.assertIsNone(res.metrics["design_score"])
             self.assertEqual(res.metrics["nouls"], {})
 
-        # Partial answers: ignores unknown keys and entries missing "noul", keeps 0.0 design_score
         def partial_handler(_path, _headers, _body):
             return 200, {
                 "answers": {
@@ -443,7 +433,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
 
         with TemporaryDirectory() as td:
             p = _make_png(Path(td) / "screen.png")
-            # Raise pass_mean_noul above 0.70 so 0.70 becomes ABSTAIN
             cfg = GateConfig(
                 systemone_url="http://127.0.0.1:9999",
                 systemone_timeout_s=12.5,
@@ -459,7 +448,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
             self.assertEqual(m_open.call_args.kwargs["timeout"], 12.5)
 
     def test_endpoint_failures_return_skip(self):
-        # 1) HTTP 503 error
         def err_503(_path, _headers, _body):
             return 503, {"error": "overloaded"}
 
@@ -470,7 +458,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
             self.assertGreaterEqual(res.elapsed_ms, 0.0)
             self.assertTrue(res.findings[0].startswith("System-One endpoint unavailable:"))
 
-        # 2) Malformed JSON body
         def bad_json(_path, _headers, _body):
             return 200, "not-valid-json{{"
 
@@ -480,7 +467,6 @@ class TestTier3SystemOnePlugin(unittest.TestCase):
             self.assertEqual(res.verdict, "SKIP")
             self.assertTrue(res.findings[0].startswith("System-One endpoint unavailable:"))
 
-        # 3) Network / connection error
         with TemporaryDirectory() as td:
             p = _make_png(Path(td) / "screen.png")
             cfg = GateConfig(systemone_url="http://127.0.0.1:1")

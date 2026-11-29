@@ -99,7 +99,6 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
         self.assertEqual(base.paste_selector, "#composer")
         self.assertTrue(base.require_paste_handler)
 
-        # Per-state override can turn off a single rule while keeping inherited thresholds
         child = RuntimeChecksConfig.from_dict({"dom_churn": False, "poll_tick_ms": 120}, base=base)
         self.assertTrue(child.has_rule(RULE_SCROLL_STABILITY))
         self.assertFalse(child.has_rule(RULE_DOM_CHURN))
@@ -107,7 +106,6 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
         self.assertEqual(child.poll_tick_ms, 120)
         self.assertEqual(child.paste_selector, "#composer")
 
-        # StateSweepConfig parses global, default-state, and per-state runtime_checks
         sweep = StateSweepConfig.from_obj({
             "include_default": True,
             "default_label": "main",
@@ -327,38 +325,32 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
             with TemporaryDirectory() as td:
                 root = Path(td)
 
-                # 1. Scroll reset fails on both page container and scrollable modal
                 s1 = capture_screens(f"{base_url}/scroll-reset-bad", root / "s1", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r1 = plug.run(s1, ctx)
                 self.assertEqual(r1.verdict, "FAIL", r1.metrics)
                 self.assertGreaterEqual(s1.dom_metrics.get("scrollStabilityViolationCount", 0), 2)
                 self.assertGreater(s1.dom_metrics.get("maxScrollDeltaPx", 0), 2.0)
 
-                # 2. <details> close fails
                 s2 = capture_screens(f"{base_url}/details-close-bad", root / "s2", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r2 = plug.run(s2, ctx)
                 self.assertEqual(r2.verdict, "FAIL", r2.metrics)
                 self.assertGreaterEqual(s2.dom_metrics.get("detailsClosedCount", 0), 1)
 
-                # 3. activeElement blur fails
                 s3 = capture_screens(f"{base_url}/focus-blur-bad", root / "s3", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r3 = plug.run(s3, ctx)
                 self.assertEqual(r3.verdict, "FAIL", r3.metrics)
                 self.assertGreaterEqual(s3.dom_metrics.get("focusDropCount", 0), 1)
 
-                # 4. selectionStart reset fails
                 s4 = capture_screens(f"{base_url}/selection-start-bad", root / "s4", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r4 = plug.run(s4, ctx)
                 self.assertEqual(r4.verdict, "FAIL", r4.metrics)
                 self.assertGreaterEqual(s4.dom_metrics.get("focusDropCount", 0), 1)
 
-                # 5. window.getSelection() wiped fails
                 s5 = capture_screens(f"{base_url}/window-selection-wiped-bad", root / "s5", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r5 = plug.run(s5, ctx)
                 self.assertEqual(r5.verdict, "FAIL", r5.metrics)
                 self.assertGreaterEqual(s5.dom_metrics.get("selectionWipedCount", 0), 1)
 
-                # 6. Synthetic telemetry refresh expression triggers failure on buggy page
                 rt_synth = RuntimeChecksConfig(
                     rules=(RULE_SCROLL_STABILITY,),
                     poll_ticks=2,
@@ -370,7 +362,6 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
                 self.assertEqual(r6.verdict, "FAIL", r6.metrics)
                 self.assertGreaterEqual(s6.dom_metrics.get("scrollStabilityViolationCount", 0), 1)
 
-                # 7. Stable page passes every check (scroll, details, focus+selectionStart, window.getSelection)
                 s7 = capture_screens(f"{base_url}/stable-ok", root / "s7", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r7 = plug.run(s7, ctx)
                 self.assertEqual(r7.verdict, "PASS", r7.findings)
@@ -381,13 +372,11 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
                 self.assertTrue(rt_scroll["selectionChecked"])
                 self.assertEqual(rt_scroll["violationCount"], 0)
 
-                # 8. State-preserving re-render keeps scroll & <details> intact -> scroll-stability PASS
                 # (No input on page; single text selection would be cleared by innerHTML so keep text unselectable or check scroll/details)
                 s8 = capture_screens(f"{base_url}/state-preserving-rerender-ok", root / "s8", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 rt_s8 = s8.dom_metrics["runtimeInvariants"][RULE_SCROLL_STABILITY]
                 self.assertEqual(rt_s8["scrollViolationCount"], 0, rt_s8)
                 self.assertEqual(rt_s8["detailsClosedCount"], 0, rt_s8)
-                # And innerHTML replacement STILL wipes window.getSelection() -> caught as a selection violation!
                 self.assertGreaterEqual(rt_s8["selectionWipedCount"], 1, rt_s8)
         finally:
             srv.shutdown()
@@ -443,7 +432,6 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
             with TemporaryDirectory() as td:
                 root = Path(td)
 
-                # Unchanged poll rewriting innerHTML fails UI-T1-DOM-CHURN
                 s_bad = capture_screens(f"{base_url}/churn-bad", root / "bad", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r_bad = plug.run(s_bad, ctx)
                 self.assertEqual(r_bad.verdict, "FAIL", r_bad.metrics)
@@ -451,13 +439,11 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
                 self.assertGreater(s_bad.dom_metrics.get("domChurnRemovedNodes", 0), 0)
                 self.assertTrue(any(RULE_DOM_CHURN in f for f in r_bad.findings), r_bad.findings)
 
-                # Guarded no-op poll passes with 0 childList churn
                 s_ok = capture_screens(f"{base_url}/churn-ok", root / "ok", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r_ok = plug.run(s_ok, ctx)
                 self.assertEqual(r_ok.verdict, "PASS", r_ok.findings)
                 self.assertEqual(s_ok.dom_metrics.get("domChurnTotal", -1), 0)
 
-                # Configured ignore selector excludes intentional live timer node
                 rt_ign = RuntimeChecksConfig(rules=(RULE_DOM_CHURN,), poll_tick_ms=180, dom_churn_ignore_selector=".live-clock")
                 s_ign = capture_screens(f"{base_url}/churn-ignored-ok", root / "ign", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt_ign)[0]
                 r_ign = plug.run(s_ign, ctx)
@@ -587,20 +573,17 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
             with TemporaryDirectory() as td:
                 root = Path(td)
 
-                # 1. Double paste via bubbling fails
                 s1 = capture_screens(f"{base_url}/paste-double-bubble-bad", root / "p1", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r1 = plug.run(s1, ctx)
                 self.assertEqual(r1.verdict, "FAIL", r1.metrics)
                 self.assertEqual(s1.dom_metrics.get("pasteHandlersFired"), 2)
                 self.assertEqual(s1.dom_metrics.get("pasteAttachmentsAdded"), 2)
 
-                # 2. Double paste reading both items and files fails
                 s2 = capture_screens(f"{base_url}/paste-items-and-files-bad", root / "p2", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r2 = plug.run(s2, ctx)
                 self.assertEqual(r2.verdict, "FAIL", r2.metrics)
                 self.assertEqual(s2.dom_metrics.get("pasteAttachmentsAdded"), 2)
 
-                # 3. Duplicate click addEventListener in render fails (both binding audit and click probe)
                 rt_clk = RuntimeChecksConfig(
                     rules=(RULE_EVENT_IDEMPOTENCY,),
                     click_selector="#action-btn",
@@ -613,7 +596,6 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
                 self.assertGreaterEqual(s3.dom_metrics.get("duplicateListenerBindingCount", 0), 1)
                 self.assertEqual(s3.dom_metrics.get("clickHandlersFired"), 2)
 
-                # 4. Clean single paste + single click passes & cleans up attachment
                 rt_both = RuntimeChecksConfig(
                     rules=(RULE_EVENT_IDEMPOTENCY,),
                     paste_selector="#composer",
@@ -632,7 +614,6 @@ class TestTier1RuntimeInvariants(unittest.TestCase):
                 self.assertEqual(s4.dom_metrics.get("clickHandlersFired"), 1)
                 self.assertTrue(s4.dom_metrics["runtimeInvariants"][RULE_EVENT_IDEMPOTENCY]["paste"]["cleanedUp"])
 
-                # 5. Static page with no paste handler has zero false positives
                 s5 = capture_screens(f"{base_url}/static-no-paste-ok", root / "p5", cfg, [(640, 480, False)], settle_s=0.15, runtime_checks=rt)[0]
                 r5 = plug.run(s5, ctx)
                 self.assertEqual(r5.verdict, "PASS", r5.findings)
@@ -911,7 +892,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
         self.assertTrue(idemp_js.isascii())
 
     def test_summarize_and_evaluate_runtime_invariants_all_branches(self):
-        # Empty input -> all SKIP
         empty_summary = summarize_runtime_metrics({})
         self.assertEqual(
             empty_summary["runtimeRules"],
@@ -926,7 +906,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
         self.assertEqual(findings_empty, [])
         self.assertEqual(verdicts_empty, empty_summary["runtimeRules"])
 
-        # Structured failures across every sub-check
         structured = summarize_runtime_metrics({
             RULE_SCROLL_STABILITY: {
                 "verdict": "FAIL",
@@ -988,7 +967,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
         self.assertIn("duplicate_listener_binding@button#ping(clickx2)", joined)
         self.assertIn("paste_multiple_attachments@textarea#composer(expected=1,actual=2)", joined)
 
-        # Custom max_dom_churn allows small churn cleanly
         churn_ok_fail, _, churn_ok_verdicts = evaluate_runtime_invariants(
             {"runtimeInvariants": {RULE_DOM_CHURN: {"verdict": "PASS", "addedNodes": 1, "removedNodes": 1}}},
             max_dom_churn=2,
@@ -996,7 +974,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
         self.assertFalse(churn_ok_fail)
         self.assertEqual(churn_ok_verdicts[RULE_DOM_CHURN], "PASS")
 
-        # Flat-metric fallback paths when runtimeInvariants dict is omitted
         flat_fail, flat_findings, flat_verdicts = evaluate_runtime_invariants({
             "scrollStabilityViolationCount": 1,
             "detailsClosedCount": 1,
@@ -1059,7 +1036,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
                     report = run_pipeline(samples, reg, ctx, target_url="http://127.0.0.1:4173/")
             return samples, report, ws
 
-        # 1. Passing mocked CDP runtime sweep installs init script & evaluates all 3 async probes
         pass_probes = {
             RULE_DOM_CHURN: {"rule": RULE_DOM_CHURN, "verdict": "PASS", "addedNodes": 0, "removedNodes": 0, "totalChurn": 0},
             RULE_SCROLL_STABILITY: {"rule": RULE_SCROLL_STABILITY, "verdict": "PASS", "violationCount": 0, "maxScrollDeltaPx": 0.0},
@@ -1093,7 +1069,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
             },
         )
 
-        # 2. Violating mocked CDP results fail Tier-1 pipeline cleanly
         fail_probes = {
             RULE_DOM_CHURN: {"rule": RULE_DOM_CHURN, "verdict": "FAIL", "addedNodes": 2, "removedNodes": 2, "totalChurn": 4},
             RULE_SCROLL_STABILITY: {
@@ -1123,7 +1098,6 @@ class TestTier1RuntimeUnitFallback(unittest.TestCase):
             },
         )
 
-        # 3. Probe JS exception must fail closed (never silently PASS or SKIP)
         _, rep_err, _ = _run_mocked(pass_probes, raise_on_rule=RULE_SCROLL_STABILITY)
         self.assertEqual(rep_err.overall_verdict, "FAIL")
         self.assertEqual(rep_err.to_dict()["runtime_invariants"][RULE_SCROLL_STABILITY], "FAIL")

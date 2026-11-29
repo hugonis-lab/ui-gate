@@ -850,7 +850,6 @@ async def _capture_async(
                 if action_error:
                     dom_metrics["stateActionError"] = action_error
 
-                # CDP performance & CLS metrics
                 await wait_paint()
                 perf = await read_perf()
                 if perf:
@@ -879,7 +878,6 @@ async def _capture_async(
                 if state_max_cls_delta is not None:
                     dom_metrics["stateMaxClsDelta"] = float(state_max_cls_delta)
 
-                # Deterministic generic-AI-slop DOM/CSS/copy probe
                 if cfg.slop_check:
                     try:
                         slop_ev = await send(

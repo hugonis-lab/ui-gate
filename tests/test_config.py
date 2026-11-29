@@ -14,12 +14,10 @@ from ui_gate.config import GateConfig, _detect_chromium, _xdg_cache_dir
 # which have dedicated fallback logic tested separately) to:
 #   (env_var_name, expected_default, override_env_value, expected_override_value)
 _ENV_FIELD_CASES: dict[str, tuple[str, object, str, object]] = {
-    # Browser capture
     "max_image_dim": ("UI_GATE_MAX_DIM", 1024, "2048", 2048),
     "auth_header": ("UI_GATE_AUTH_HEADER", "", "X-Test-Auth", "X-Test-Auth"),
     "auth_query_param": ("UI_GATE_AUTH_QUERY_PARAM", "", "token", "token"),
     "auth_token": ("UI_GATE_AUTH_TOKEN", "", "demo-token-val", "demo-token-val"),
-    # Tier 1 thresholds
     "min_touch_px": ("UI_GATE_MIN_TOUCH_PX", 44, "48", 48),
     "hard_min_touch_px": ("UI_GATE_HARD_MIN_TOUCH_PX", 24, "32", 32),
     "min_apca_body_lc": ("UI_GATE_MIN_APCA_BODY_LC", 60, "75", 75),
@@ -35,7 +33,6 @@ _ENV_FIELD_CASES: dict[str, tuple[str, object, str, object]] = {
     "allow_emojis": ("UI_GATE_ALLOW_EMOJIS", False, "1", True),
     "emoji_ignore_selector": ("UI_GATE_EMOJI_IGNORE_SELECTOR", "", "  .user-content  ", ".user-content"),
     "max_console_errors": ("UI_GATE_MAX_CONSOLE_ERRORS", 0, "3", 3),
-    # Tier 1 CDP latency, CLS, 5-state coverage & slop guardrails
     "max_cls": ("UI_GATE_MAX_CLS", 0.10, "0.25", 0.25),
     "max_cls_delta": ("UI_GATE_MAX_CLS_DELTA", 0.05, "0.12", 0.12),
     "max_load_ms": ("UI_GATE_MAX_LOAD_MS", 5000.0, "3000", 3000.0),
@@ -54,7 +51,6 @@ _ENV_FIELD_CASES: dict[str, tuple[str, object, str, object]] = {
     "require_five_states": ("UI_GATE_REQUIRE_FIVE_STATES", False, "true", True),
     "required_states": ("UI_GATE_REQUIRED_STATES", "", " empty,error ", "empty,error"),
     "strict_merge_gate": ("UI_GATE_STRICT", False, "yes", True),
-    # Tier 1 runtime invariants
     "runtime_checks": ("UI_GATE_RUNTIME_CHECKS", "", " scroll,churn ", "scroll,churn"),
     "scroll_tolerance_px": ("UI_GATE_SCROLL_TOLERANCE_PX", 2.0, "5.5", 5.5),
     "scroll_target_px": ("UI_GATE_SCROLL_TARGET_PX", 300, "600", 600),
@@ -66,21 +62,18 @@ _ENV_FIELD_CASES: dict[str, tuple[str, object, str, object]] = {
     "idempotency_paste_selector": ("UI_GATE_IDEMPOTENCY_PASTE_SELECTOR", "", " textarea ", "textarea"),
     "idempotency_attachment_selector": ("UI_GATE_IDEMPOTENCY_ATTACHMENT_SELECTOR", "", " .attach ", ".attach"),
     "idempotency_click_selector": ("UI_GATE_IDEMPOTENCY_CLICK_SELECTOR", "", " button.send ", "button.send"),
-    # Tier 3 System-One
     "systemone_url": ("UI_GATE_SYSTEMONE_URL", "http://127.0.0.1:8082", "http://127.0.0.1:9099", "http://127.0.0.1:9099"),
     "systemone_api_key": ("UI_GATE_SYSTEMONE_API_KEY", "", "s1-test-key", "s1-test-key"),
     "systemone_timeout_s": ("UI_GATE_SYSTEMONE_TIMEOUT_S", 60.0, "15.5", 15.5),
     "pass_mean_noul": ("UI_GATE_PASS_MEAN_NOUL", 0.62, "0.70", 0.70),
     "pass_ship_noul": ("UI_GATE_PASS_SHIP_NOUL", 0.55, "0.60", 0.60),
     "fail_mean_noul": ("UI_GATE_FAIL_MEAN_NOUL", 0.40, "0.35", 0.35),
-    # Tier 4 VLM
     "vlm_url": ("UI_GATE_VLM_URL", "", "http://127.0.0.1:8083/v1", "http://127.0.0.1:8083/v1"),
     "vlm_model": ("UI_GATE_VLM_MODEL", "", "test-vision-model", "test-vision-model"),
     "vlm_api_key": ("UI_GATE_VLM_API_KEY", "", "vlm-test-key", "vlm-test-key"),
     "vlm_reasoning_effort": ("UI_GATE_VLM_REASONING_EFFORT", "low", "high", "high"),
     "vlm_max_tokens": ("UI_GATE_VLM_MAX_TOKENS", 2048, "4096", 4096),
     "vlm_timeout_s": ("UI_GATE_VLM_TIMEOUT_S", 120.0, "45.0", 45.0),
-    # Plugins & GPU safety guard
     "plugins": ("UI_GATE_PLUGINS", "", "pkg.mod:factory", "pkg.mod:factory"),
     "max_gpu_watts": ("UI_GATE_MAX_GPU_WATTS", 0.0, "185.0", 185.0),
 }
