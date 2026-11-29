@@ -7,8 +7,10 @@ import io
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -891,23 +893,30 @@ async def _run_flow_async(
     redacted_target_url = redact_url(raw_first_url)
 
     port = _free_port()
-    proc = subprocess.Popen(
-        [
-            cfg.chromium_bin,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            f"--remote-debugging-port={port}",
-            f"--window-size={vw},{vh}",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
+    user_data_dir = tempfile.mkdtemp(prefix="ui-gate-chromium-")
+    proc: subprocess.Popen[bytes] | None = None
     try:
+        proc = subprocess.Popen(
+            [
+                cfg.chromium_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-background-networking",
+                f"--user-data-dir={user_data_dir}",
+                f"--remote-debugging-port={port}",
+                f"--window-size={vw},{vh}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         ws_url = None
-        for _ in range(50):
+        for _ in range(160):
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as r:
                     for t in json.loads(r.read()):
@@ -1467,11 +1476,17 @@ async def _run_flow_async(
                 findings=findings,
             )
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except Exception:
-            proc.kill()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        shutil.rmtree(user_data_dir, ignore_errors=True)
 
 
 def run_flow(

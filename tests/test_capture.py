@@ -581,6 +581,8 @@ class TestCaptureScreensBasics(unittest.TestCase):
             args = popen_mock.call_args.args[0]
             self.assertEqual(args[0], "/usr/bin/chromium")
             self.assertIn("--headless=new", args)
+            self.assertIn("--disable-dev-shm-usage", args)
+            self.assertTrue(any(a.startswith("--user-data-dir=") for a in args))
             self.assertTrue(any(a.startswith("--remote-debugging-port=") for a in args))
             self.assertIn("--window-size=1280,800", args)
             self.assertEqual(args[-1], "about:blank")
@@ -624,7 +626,7 @@ class TestCaptureScreensBasics(unittest.TestCase):
                 )
             self.assertIn("Chromium CDP failed to start", str(ctx.exception))
             self.assertEqual(proc.terminate_calls, 1)
-            self.assertEqual(proc.wait_calls, [3])
+            self.assertEqual(proc.wait_calls, [3, 2])
             self.assertEqual(proc.kill_calls, 1, "proc.kill() must be called on wait timeout")
 
     def test_startup_timeout_non_page_list(self):
