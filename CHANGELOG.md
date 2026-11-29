@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit test coverage across `ui_gate.capture`, `ui_gate.cli`, `render_ci_template`, `flide_int8_sm86`, and `flide-test` extras with fail-closed CI skip gates.
 - Root open-source community and security policies (`CONTRIBUTING.md`, `SECURITY.md`, and `CODE_OF_CONDUCT.md`).
 - Self-hosted Forgejo CI workflow (`.forgejo/workflows/ci.yml`) mirroring Tier-1 Chromium tests, optional Flide engine checks, CLI verification, and strict `repo-guard` hygiene audits.
+- Root repository agent contract (`AGENTS.md`) capturing invariants, Tier-0 status, verification commands, and strict `repo-guard` hygiene rules.
 
 ### Changed
 - Rewrote `README.md` for human readability and documented `ui-gate init-ci` and Tier-1 thresholds.
