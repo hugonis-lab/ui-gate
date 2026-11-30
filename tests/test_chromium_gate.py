@@ -276,15 +276,47 @@ class TestChromiumGate(unittest.TestCase):
             self.assertTrue(fail_md.isascii(), fail_md)
 
     def test_ci_workflow_enforces_chromium_gate_and_step_summary(self):
-        ci_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+        repo_root = Path(__file__).resolve().parent.parent
+        ci_path = repo_root / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci_path.is_file(), f"Missing CI workflow: {ci_path}")
         content = ci_path.read_text(encoding="utf-8")
         self.assertTrue(content.isascii(), "CI workflow must stay ASCII / zero-emoji")
         self.assertIn('UI_GATE_REQUIRE_CHROMIUM: "1"', content)
         self.assertIn('UI_GATE_SKIP_SUMMARY: "1"', content)
-        self.assertIn("python3 -m unittest discover -s tests -v", content)
+        self.assertIn('.[dev]', content)
+        self.assertIn("python3 -m coverage run -m unittest discover -s tests -v", content)
+        self.assertIn("python3 -m coverage report", content)
         self.assertIn("GITHUB_STEP_SUMMARY", content)
         self.assertIn("ui-gate --help", content)
+
+        forgejo_ci = repo_root / ".forgejo" / "workflows" / "ci.yml"
+        self.assertTrue(forgejo_ci.is_file(), f"Missing Forgejo CI workflow: {forgejo_ci}")
+        forgejo_content = forgejo_ci.read_text(encoding="utf-8")
+        self.assertTrue(forgejo_content.isascii(), "Forgejo CI workflow must stay ASCII / zero-emoji")
+        self.assertIn("python3 -m coverage run -m unittest discover -s tests -v", forgejo_content)
+        self.assertIn("python3 -m coverage report", forgejo_content)
+
+    def test_pyproject_declares_dev_extra_pytest_and_coverage_floor(self):
+        import tomllib
+
+        pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        dev_deps = "\n".join(data["project"]["optional-dependencies"]["dev"])
+        self.assertIn("pytest", dev_deps)
+        self.assertIn("pytest-cov", dev_deps)
+        self.assertIn("coverage[toml]", dev_deps)
+
+        pytest_cfg = data["tool"]["pytest"]["ini_options"]
+        self.assertEqual(pytest_cfg["testpaths"], ["tests"])
+
+        cov_run = data["tool"]["coverage"]["run"]
+        self.assertTrue(cov_run["branch"])
+        self.assertEqual(cov_run["source"], ["ui_gate"])
+
+        cov_rep = data["tool"]["coverage"]["report"]
+        self.assertTrue(cov_rep["show_missing"])
+        self.assertTrue(cov_rep["skip_empty"])
+        self.assertGreaterEqual(cov_rep["fail_under"], 80)
 
 
 if __name__ == "__main__":

@@ -39,14 +39,14 @@ Never weaken default `UI_GATE_ALLOW_EMOJIS=0` detection across DOM, CSS, and flo
 
 ## Verification
 
-Run the fail-closed Chromium suite, optional Flide engine suite, CLI entrypoint checks, and strict hygiene audit (matching `.forgejo/workflows/ci.yml`, `.github/workflows/ci.yml`, and `CONTRIBUTING.md`):
+Run the fail-closed Chromium suite with branch coverage enforcement (80% floor in [`pyproject.toml`](pyproject.toml)), optional Flide engine suite, CLI entrypoint checks, and strict hygiene audit (matching `.forgejo/workflows/ci.yml`, `.github/workflows/ci.yml`, and `CONTRIBUTING.md`):
 
 ```bash
-UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 python3 -m unittest discover -s tests -v
+UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 make coverage
 UI_GATE_REQUIRE_FLIDE_DEPS=1 UI_GATE_SKIP_SUMMARY=1 python3 -m unittest discover -s tests -p "test_flide*.py" -v
 python3 -m ui_gate.cli --help >/dev/null
 ./bin/ui-gate --help >/dev/null
 repo-guard audit-repo --strict .
 ```
 
-On hosts without `torch` and `triton` installed, run the Chromium test suite, CLI checks, and `repo-guard audit-repo --strict .` (the minimal-install Flide contract tests still run inside the main suite).
+On hosts without `torch` and `triton` installed, run `UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 make coverage` (or `make test`), CLI checks, and `repo-guard audit-repo --strict .` (the minimal-install Flide contract tests still run inside the main suite).

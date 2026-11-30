@@ -27,7 +27,7 @@ jobs:
           fi
           git log -1 --oneline
 
-      - name: Run unit and Tier-1 Chromium gate tests
+      - name: Run unit, Tier-1 Chromium gate tests, and enforce coverage floor
         shell: bash
         env:
           UI_GATE_REQUIRE_CHROMIUM: "1"
@@ -35,6 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 --version
+          python3 -m coverage --version
           BIN="${UI_GATE_CHROMIUM_BIN:-${CHROMIUM_BIN:-$(command -v chromium || command -v chromium-browser || command -v google-chrome || command -v google-chrome-stable || true)}}"
           if [ -z "$BIN" ]; then
             echo "No Chromium or Chrome binary found on runner" >&2
@@ -42,7 +43,10 @@ jobs:
           fi
           echo "Detected Chromium binary: ${BIN}"
           "$BIN" --version || true
-          UI_GATE_CHROMIUM_BIN="$BIN" python3 -m unittest discover -s tests -v
+          TMP_COV="$(mktemp)"
+          trap 'rm -f -- "$TMP_COV"' EXIT
+          COVERAGE_FILE="$TMP_COV" UI_GATE_CHROMIUM_BIN="$BIN" python3 -m coverage run -m unittest discover -s tests -v
+          COVERAGE_FILE="$TMP_COV" python3 -m coverage report
 
       - name: Run Flide engine tests when torch and triton are available
         shell: bash

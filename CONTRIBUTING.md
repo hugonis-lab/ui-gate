@@ -8,36 +8,38 @@ Thank you for contributing to UI Gate. This guide covers local setup, Chromium a
 - Git
 - Runtime dependencies declared in [`pyproject.toml`](pyproject.toml): `numpy>=1.26`, `pillow>=10.0`, `websockets>=12.0`
 - A local Chromium or Google Chrome binary (`chromium`, `chromium-browser`, or `google-chrome`) for live Tier-1 CDP capture and layout checks
-- Optional extras: `[flide-test]` (`torch`, `triton` on Linux) for CPU/mocked `flide_int8_sm86` engine tests, and `[flide]` for full Ampere (`sm_86+`) INT8 serving.
+- Optional extras: `[dev]` (`pytest`, `pytest-cov`, `coverage[toml]`) for local/CI branch coverage gates, `[flide-test]` (`torch`, `triton` on Linux) for CPU/mocked `flide_int8_sm86` engine tests, and `[flide]` for full Ampere (`sm_86+`) INT8 serving.
 
 ## Local Setup
 
-Clone the repository, create a virtual environment, and install UI Gate in editable mode:
+Clone the repository, create a virtual environment, and install UI Gate in editable mode with dev/coverage tools:
 
 ```bash
 git clone https://github.com/hugonis-lab/ui-gate.git
 cd ui-gate
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install -e .
+python3 -m pip install -e ".[dev]"
 ```
 
 To also run the `flide_int8_sm86` engine test suite locally:
 
 ```bash
-python3 -m pip install -e ".[flide-test]"
+python3 -m pip install -e ".[dev,flide-test]"
 ```
 
 Review [`.env.example`](.env.example) to configure `UI_GATE_CHROMIUM_BIN`, Tier-1 thresholds, or optional Tier-3 (`UI_GATE_SYSTEMONE_URL`) and Tier-4 (`UI_GATE_VLM_URL`) endpoints outside Git.
 
 ## Running Tests and Audits
 
-Run the full unit and Tier-1 Chromium test suite with fail-closed Chromium gating (matching the `test` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and `verify` in [`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml)):
+Run the full unit and Tier-1 Chromium test suite with fail-closed Chromium gating and the 80% branch coverage floor (matching the `test` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and `verify` in [`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml)):
 
 ```bash
-UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 python3 -m unittest discover -s tests -v
+UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 make coverage
 ui-gate --help >/dev/null
 ```
+
+You can also run tests via `pytest --cov` when `[dev]` is installed, or `UI_GATE_REQUIRE_CHROMIUM=1 UI_GATE_SKIP_SUMMARY=1 make test` without coverage.
 
 Run the fail-closed Flide engine test suite (matching the `flide-engine` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 

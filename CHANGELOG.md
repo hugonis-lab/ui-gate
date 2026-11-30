@@ -8,7 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `dev` extra (`pytest`, `pytest-cov`, `coverage`) with pytest + coverage configuration: branch coverage over `ui_gate`, `fail_under = 80` CI floor (optional torch-only `flide_int8_sm86` engine module excluded; covered by the dedicated flide suite).
 - Initial composable 4-tier `ui-gate` CLI and `sm_86` INT8 Flide engine plugin.
 - `ui-gate init-ci` command generating Forgejo, GitHub Actions, and pre-push hook templates.
 - Declarative UX flow engine, Mermaid flow reports, and multi-frame System-One scoring.
@@ -23,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Self-hosted Forgejo CI workflow (`.forgejo/workflows/ci.yml`) mirroring Tier-1 Chromium tests, optional Flide engine checks, CLI verification, and strict `repo-guard` hygiene audits.
 - Root repository agent contract (`AGENTS.md`) capturing invariants, Tier-0 status, verification commands, and strict `repo-guard` hygiene rules.
 - Root `.editorconfig` and `.python-version` (`3.12`) runtime toolchain pin.
-- Dev optional-dependencies extra (`pytest`, `pytest-cov`, `coverage[toml]`), `[tool.pytest.ini_options]`, 80% branch coverage floor (`[tool.coverage.*]`), `Makefile` test/coverage targets, expanded `ui_gate.flows` unit tests, and headless CI coverage gates.
+- Dev optional-dependencies extra (`pytest`, `pytest-cov`, `coverage[toml]`), `[tool.pytest.ini_options]`, 80% branch coverage floor (`[tool.coverage.*]`, excluding optional torch/triton `flide_int8_sm86.py` covered by the dedicated Flide suite), `Makefile` test/coverage targets, expanded `ui_gate.flows` unit tests, and headless Forgejo/GitHub CI coverage gates.
 
 ### Changed
 - Rewrote `README.md` for human readability and documented `ui-gate init-ci` and Tier-1 thresholds.
