@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Rewrote `README.md` for human readability and documented `ui-gate init-ci` and Tier-1 thresholds.
 - Tightened vertical clip tolerance to 1px and enforced fail-closed Chromium CI gating.
+- Documented `UI_GATE_FLOW_MAX_FRAME_DIM` and Flide INT8 tuning env vars (`FLIDE_OPT_V2`, `FLIDE_FUSED_FFN`, `FLIDE_FUSED_RMS`, `FLIDE_INT8_VISION`, `FLIDE_COMPACT_GRAPHS`) in `.env.example`.
 
 ### Fixed
 - Clipped interactive bounding rects by scroll-overflow ancestors to avoid offscreen false positives.
